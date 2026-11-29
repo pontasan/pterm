@@ -854,6 +854,7 @@ final class TerminalController {
     private func sendControlCharacter(_ controlCharacter: UInt8) {
         let data = Data([controlCharacter])
         suppressScrollbackClear = false
+        debugInputObserverForTesting?(data)
         auditLogger?.recordInput(data)
         pty.writeControlCharacter(controlCharacter)
     }
@@ -2357,6 +2358,15 @@ final class TerminalController {
                 ? max(0, scrollbackCount - scrollOffset)
                 : scrollbackCount
             return evicted + firstVisibleAbsoluteRow + viewportRow
+        }
+    }
+
+    /// The global rows of the first and the last row the terminal holds, scrollback included.
+    func entireBufferExtent() -> (firstGlobalRow: Int, lastGlobalRow: Int, cols: Int) {
+        lock.withReadLock {
+            let dimensions = visibleGridDimensionsLocked()
+            let first = scrollback.totalEvictedRows
+            return (first, first + scrollback.rowCount + dimensions.rows - 1, dimensions.cols)
         }
     }
 

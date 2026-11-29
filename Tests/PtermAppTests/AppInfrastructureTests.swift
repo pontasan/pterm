@@ -1595,7 +1595,7 @@ final class AppInfrastructureTests: XCTestCase {
         }
     }
 
-    func testAppNoteStoreImportEncryptionKeyRejectsInvalidLengthBeforeKeychainMutation() {
+    func testAppNoteStoreImportEncryptionKeyRejectsInvalidLengthBeforeKeyMutation() {
         let store = AppNoteStore(rootDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
 
         XCTAssertThrowsError(try store.importEncryptionKey(Data(repeating: 0xAA, count: 31))) { error in
@@ -1607,14 +1607,13 @@ final class AppInfrastructureTests: XCTestCase {
     }
 
     func testAppNoteStoreLoadNoteRejectsCorruptEncryptedPayload() throws {
-        try withTemporaryDirectory { directory in
-            try Data("not-an-encrypted-note".utf8).write(to: directory.appendingPathComponent("note.enc"))
+        try withTemporaryPtermProfile { directory in
             let store = AppNoteStore(rootDirectory: directory)
+            try store.importEncryptionKey(Data(repeating: 0x44, count: 32))
+            try Data("not-an-encrypted-note".utf8).write(to: directory.appendingPathComponent("note.enc"))
 
             XCTAssertThrowsError(try store.loadNote()) { error in
-                guard case AppNoteError.invalidFormat = error else {
-                    return XCTFail("Expected invalidFormat, got \(error)")
-                }
+                XCTAssertEqual(error as? AppNoteError, .undecryptable)
             }
         }
     }
@@ -1622,18 +1621,13 @@ final class AppInfrastructureTests: XCTestCase {
     func testAppNoteStoreLoadNoteRejectsDecryptedPayloadWithInvalidUTF8() throws {
         try withTemporaryDirectory { directory in
             let store = AppNoteStore(rootDirectory: directory)
-            let originalKey = try store.exportEncryptionKey()
-            defer { try? store.importEncryptionKey(originalKey) }
-
             let importedKey = Data(repeating: 0x44, count: 32)
             try store.importEncryptionKey(importedKey)
             let ciphertext = try encryptedNotePayloadForTest(plaintext: Data([0xFF]), key: importedKey)
             try ciphertext.write(to: directory.appendingPathComponent("note.enc"))
 
             XCTAssertThrowsError(try store.loadNote()) { error in
-                guard case AppNoteError.invalidFormat = error else {
-                    return XCTFail("Expected invalidFormat, got \(error)")
-                }
+                XCTAssertEqual(error as? AppNoteError, .undecryptable)
             }
         }
     }
@@ -1642,7 +1636,6 @@ final class AppInfrastructureTests: XCTestCase {
         try withTemporaryDirectory { directory in
             let store = AppNoteStore(rootDirectory: directory)
             let originalKey = try store.exportEncryptionKey()
-            defer { try? store.importEncryptionKey(originalKey) }
 
             let importedKey = Data(repeating: 0x55, count: 32)
             XCTAssertNotEqual(originalKey, importedKey)
@@ -1957,6 +1950,40 @@ final class AppInfrastructureTests: XCTestCase {
 
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(values.sorted(), Array(0..<10))
+    }
+
+    /// Re-entry detection must only object to a lock the thread still holds: a released lock,
+    /// a refused try and a different lock are all free to take.
+    func testReadWriteLockAllowsSequentialAndDistinctAcquisitionsOnOneThread() {
+        let lock = ReadWriteLock()
+        let other = ReadWriteLock()
+
+        XCTAssertEqual(lock.withReadLock { 1 }, 1)
+        XCTAssertEqual(lock.withWriteLock { 2 }, 2)
+        XCTAssertEqual(lock.tryWithReadLock { 3 }, 3)
+        XCTAssertEqual(lock.withReadLock { other.withWriteLock { other === lock ? 0 : 4 } }, 4)
+        XCTAssertEqual(lock.withWriteLock { other.withReadLock { 5 } }, 5)
+
+        // A try refused because another thread writes leaves nothing recorded as held.
+        let writing = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            lock.withWriteLock {
+                writing.signal()
+                release.wait()
+            }
+            finished.signal()
+        }
+        writing.wait()
+        XCTAssertNil(lock.tryWithReadLock { 6 })
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(lock.withWriteLock { 7 }, 7)
+
+        struct Failure: Error {}
+        XCTAssertThrowsError(try lock.withWriteLock { throw Failure() })
+        XCTAssertEqual(lock.withReadLock { 8 }, 8)
     }
 
     func testClipboardFileStoreQuotesPathsAndDeletesExpiredFiles() throws {
@@ -2334,15 +2361,56 @@ final class AppInfrastructureTests: XCTestCase {
         }
     }
 
-    func testAuditKeyStoreCreatesAndReloadsStableKeyFromKeychain() throws {
-        // Clean up any previous test key
-        try? AuditKeyStore.deleteKeyFromKeychain()
-        defer { try? AuditKeyStore.deleteKeyFromKeychain() }
+    func testAuditKeyStoreCreatesAndReloadsStableKeyInsideInjectedProfile() throws {
+        try withTemporaryPtermProfile { profileRoot in
+            let first = try AuditKeyStore.loadOrCreateKey()
+            let second = try AuditKeyStore.loadOrCreateKey()
+            XCTAssertEqual(first.withUnsafeBytes { Data($0) }, second.withUnsafeBytes { Data($0) })
+            XCTAssertEqual(first.withUnsafeBytes { Data($0) }.count, 32)
 
-        let first = try AuditKeyStore.loadOrCreateKey()
-        let second = try AuditKeyStore.loadOrCreateKey()
-        XCTAssertEqual(first.withUnsafeBytes { Data($0) }, second.withUnsafeBytes { Data($0) })
-        XCTAssertEqual(first.withUnsafeBytes { Data($0) }.count, 32)
+            let keyFile = profileRoot.appendingPathComponent("keys/com.pterm.audit/encryption-key")
+            XCTAssertEqual(try Data(contentsOf: keyFile), first.withUnsafeBytes { Data($0) })
+            XCTAssertEqual(try posixPermissions(of: keyFile), 0o600)
+
+            // A deleted key is not replaced behind the user's back: see KeyLossRecoveryTests.
+            try AuditKeyStore.deleteKey()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path))
+            XCTAssertThrowsError(try AuditKeyStore.loadOrCreateKey()) { error in
+                XCTAssertEqual(error as? AuditKeyError, .keyMissing(earlierLogs: []))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path))
+        }
+    }
+
+    /// A profile that is not the user's own never reaches the login Keychain: its keys are
+    /// files of its own, and each profile has its own.
+    func testProfileSecretsStayInsideTheProfileThatOwnsThem() throws {
+        XCTAssertFalse(PtermDirectories.isUserProfile, "The test process must not run against ~/.pterm")
+        let item = ProfileSecretStore.Item(service: "com.pterm.test-secret", account: "key")
+        let first = Data(repeating: 0x11, count: 32)
+        let second = Data(repeating: 0x22, count: 32)
+        try withTemporaryPtermProfile { firstRoot in
+            XCTAssertFalse(PtermDirectories.isUserProfile)
+            XCTAssertNil(try ProfileSecretStore.load(item))
+            try ProfileSecretStore.add(item, first)
+            XCTAssertEqual(try ProfileSecretStore.load(item), first)
+            XCTAssertThrowsError(try ProfileSecretStore.add(item, second)) { error in
+                XCTAssertEqual(error as? ProfileSecretStore.Failure, .alreadyExists)
+            }
+            XCTAssertEqual(try ProfileSecretStore.load(item), first)
+
+            try withTemporaryPtermProfile { secondRoot in
+                XCTAssertNotEqual(firstRoot, secondRoot)
+                XCTAssertNil(try ProfileSecretStore.load(item))
+                try ProfileSecretStore.add(item, second)
+                XCTAssertEqual(try ProfileSecretStore.load(item), second)
+            }
+            XCTAssertEqual(try ProfileSecretStore.load(item), first)
+
+            try ProfileSecretStore.delete(item)
+            try ProfileSecretStore.delete(item)
+            XCTAssertNil(try ProfileSecretStore.load(item))
+        }
     }
 
     func testAuditPathBuilderUsesProvidedTimeZone() {

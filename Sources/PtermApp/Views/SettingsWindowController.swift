@@ -146,6 +146,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         fatalError("init(coder:) not implemented")
     }
 
+    static var debugSectionCountForTesting: Int { Section.allCases.count }
+
+    /// Shows a section as selecting it in the sidebar does.
+    func debugShowSectionForTesting(index: Int) {
+        guard let section = Section(rawValue: index) else {
+            preconditionFailure("No settings section \(index)")
+        }
+        currentSection = section
+        showContentForSection(section)
+    }
+
     func showWindow() {
         loadConfigData()
         showContentForSection(currentSection)
@@ -179,7 +190,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         } catch {
             loadConfigData()
             showContentForSection(currentSection)
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
         }
     }
 
@@ -1719,7 +1730,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
 
-        if alert.runModal() == .alertFirstButtonReturn {
+        if ModalPresenter.run(alert) == .alertFirstButtonReturn {
             resetToFactoryDefaults()
         }
     }
@@ -2012,9 +2023,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         return value as? Int
     }
 
+    /// Stored colors are sRGB, in both directions: the well shows the color that was picked.
     private func nsColor(for color: RGBColor) -> NSColor {
         NSColor(
-            calibratedRed: CGFloat(color.red) / 255.0,
+            srgbRed: CGFloat(color.red) / 255.0,
             green: CGFloat(color.green) / 255.0,
             blue: CGFloat(color.blue) / 255.0,
             alpha: 1.0
@@ -2022,7 +2034,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func rgbColor(from color: NSColor) -> RGBColor {
-        let converted = color.usingColorSpace(.deviceRGB) ?? color
+        guard let converted = color.usingColorSpace(.sRGB) else {
+            preconditionFailure("Color well produced a color without an sRGB representation: \(color)")
+        }
         return RGBColor(
             red: UInt8((max(0.0, min(1.0, converted.redComponent)) * 255.0).rounded()),
             green: UInt8((max(0.0, min(1.0, converted.greenComponent)) * 255.0).rounded()),

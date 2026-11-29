@@ -37,6 +37,16 @@ enum PtermDirectories {
     /// Workspace data: ~/.pterm/workspaces/
     static var workspaces: URL { base.appendingPathComponent("workspaces") }
 
+    /// Whether the profile in use is the user's own, ~/.pterm, rather than one given at
+    /// launch or injected by a test.
+    static var isUserProfile: Bool {
+        base == userProfileDirectory.standardizedFileURL
+    }
+
+    private static var userProfileDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pterm", isDirectory: true)
+    }
+
     static var isUsingOverriddenBaseDirectory: Bool {
         overrideLock.lock()
         let overridden = overriddenBaseDirectory != nil
@@ -113,7 +123,7 @@ enum PtermDirectories {
         if NSClassFromString("XCTestCase") != nil {
             return prepareTestProcessBaseDirectory()
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pterm", isDirectory: true)
+        return userProfileDirectory
     }
 
     private static func prepareTestProcessBaseDirectory() -> URL {

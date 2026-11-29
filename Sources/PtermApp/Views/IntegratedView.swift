@@ -892,6 +892,45 @@ final class IntegratedView: MTKView, NSDraggingSource {
         updateLayoutCacheIfNeeded()
     }
 
+    /// Where the overview takes clicks, in its own coordinates, as laid out now.
+    struct DebugHitTargets {
+        struct Terminal {
+            let id: UUID
+            let thumbnail: NSRect
+            let title: NSRect
+            let close: NSRect
+        }
+        struct Workspace {
+            let name: String
+            let header: NSRect
+            let add: NSRect
+            let close: NSRect
+            let selectAll: NSRect
+            let deselect: NSRect
+            let terminals: [Terminal]
+        }
+        let addWorkspace: NSRect
+        let workspaces: [Workspace]
+    }
+
+    func debugHitTargetsForTesting() -> DebugHitTargets {
+        prepareLayoutForInteractionIfNeeded()
+        return DebugHitTargets(
+            addWorkspace: addWorkspaceButtonFrame,
+            workspaces: cachedWorkspaceLayouts.map { workspace in
+                DebugHitTargets.Workspace(
+                    name: workspace.name, header: workspace.headerFrame, add: workspace.addFrame,
+                    close: workspace.closeFrame, selectAll: workspace.selectAllFrame,
+                    deselect: workspace.deselectFrame,
+                    terminals: workspace.terminals.map {
+                        DebugHitTargets.Terminal(id: $0.controller.id, thumbnail: $0.thumbnail,
+                                                 title: $0.title, close: $0.close)
+                    })
+            })
+    }
+
+    static var debugWorkspacePasteboardTypeForTesting: NSPasteboard.PasteboardType { workspacePasteboardType }
+
     func debugReleaseLayoutStorageForTesting() {
         releaseLayoutStorage()
     }
@@ -2529,7 +2568,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
         alert.accessoryView = field
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
         let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, newName != workspace else { return }
         onRenameWorkspace?(workspace, newName)
@@ -2544,7 +2583,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
         alert.accessoryView = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
         let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         onRenameTerminalTitle?(controller, value.isEmpty ? nil : value)
     }

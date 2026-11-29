@@ -224,6 +224,7 @@ final class PTY {
         // unavailable.  The C function performs: fork → child: close(master),
         // setsid, TIOCSCTTY, dup2(slave,0/1/2), close(slave), close fds 3..rlimit.
         // In the parent it closes the slave fd.
+        let homeDirectory = Self.shellHomeDirectory
         let pid = pterm_fork_pty(amaster, aslave)
 
         if pid < 0 {
@@ -239,7 +240,8 @@ final class PTY {
                 shellPath: resolvedShellPath,
                 termEnv: safeTerm,
                 initialDirectory: initialDirectory,
-                ptermTerminalID: ptermTerminalID
+                ptermTerminalID: ptermTerminalID,
+                homeDirectory: homeDirectory
             )
             if let resolvedExecutablePath {
                 let argv = Self.makeExecArguments(
@@ -490,16 +492,37 @@ final class PTY {
         return argv
     }
 
+    /// The home directory child processes start with.
+    ///
+    /// A test process gets a home of its own, as it gets a profile of its own: a shell
+    /// started in the user's home would read their startup files and could write their
+    /// history. The directory holds an empty `.zshrc` so that zsh finds a configured user.
+    static let shellHomeDirectory: String = {
+        guard TestProcess.isRunningTests else {
+            let userInfo = getpwuid(getuid())
+            return userInfo.flatMap { String(validatingUTF8: $0.pointee.pw_dir) }
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+        }
+        let home = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent(".pterm-tests-home-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try Data().write(to: home.appendingPathComponent(".zshrc"))
+        } catch {
+            preconditionFailure("The test process home could not be created: \(error)")
+        }
+        return home.path
+    }()
+
     private func setupChildEnvironment(
         shellPath: String,
         termEnv: String,
         initialDirectory: String?,
-        ptermTerminalID: String?
+        ptermTerminalID: String?,
+        homeDirectory: String
     ) {
         let userInfo = getpwuid(getuid())
-        let fallbackHome = FileManager.default.homeDirectoryForCurrentUser.path
-        let homeDirectory = userInfo.flatMap { String(validatingUTF8: $0.pointee.pw_dir) }
-            ?? fallbackHome
         let userName = userInfo.flatMap { String(validatingUTF8: $0.pointee.pw_name) }
             ?? NSUserName()
 

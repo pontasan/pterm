@@ -257,7 +257,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminalView: TerminalView?
     /// The clipboard of copy, cut, paste and OSC 52. Replaceable so that verification never
     /// touches the clipboard of the person using the machine.
-    var terminalPasteboard: NSPasteboard = .general
+    /// The clipboard that Copy and Paste in a terminal use.
+    lazy var terminalPasteboard: NSPasteboard = SystemActions.pasteboard
     private var searchBarView: SearchBarView?
     /// The terminal view that was active when search started.
     /// Kept stable during search so switching focus to the search field
@@ -793,25 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        appWindow.onBackToIntegratedShortcut = { [weak self] in
-            guard let self else { return }
-            switch self.viewMode {
-            case .focused, .split:
-                self.switchToIntegrated()
-            case .integrated:
-                break
-            }
-        }
-        appWindow.onInterruptShortcut = { [weak self] in
-            self?.handleHighPriorityInterruptShortcut() ?? false
-        }
-        appWindow.onCommandModifierChange = { [weak self] isHeld in
-            guard let self else { return }
-            if !isHeld {
-                self.commandIdentityHeaderSuppressedUntilCommandRelease = false
-            }
-            self.setCommandIdentityHeadersVisible(self.currentCommandIdentityHeadersVisible())
-        }
+        connectWindowEvents(of: appWindow)
         window = appWindow
         window.center()
         window.title = "pterm"
@@ -831,16 +814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.setFrame(restoredSession.windowFrame.rect, display: false)
         }
 
-        statusBarView = StatusBarView(frame: statusBarFrame())
-        statusBarView.autoresizingMask = [.width, .maxYMargin]
-        statusBarView.onBackToIntegrated = { [weak self] in
-            self?.backToIntegratedView(nil)
-        }
-        statusBarView.onOpenNote = { [weak self] in
-            self?.editAppNote()
-        }
+        installStatusBar()
         statusBarView.setFPSVisible(config.textInteraction.showFPSInStatusBar)
-        contentHostView().addSubview(statusBarView)
         updateFPSRefreshTimer()
 
         // Create terminal manager with initial grid size
@@ -959,7 +934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.addButton(withTitle: "Quit")
                 alert.addButton(withTitle: "Cancel")
 
-                let response = alert.runModal()
+                let response = ModalPresenter.run(alert)
                 if response == .alertSecondButtonReturn {
                     return .terminateCancel
                 }
@@ -1017,7 +992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     alert.messageText = "Failed to start terminal"
                     alert.informativeText = "\(error)"
                     alert.alertStyle = .critical
-                    alert.runModal()
+                    ModalPresenter.run(alert)
                 },
                 configure: { [weak self] controller in
                     self?.configureController(controller)
@@ -1029,7 +1004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.messageText = "Failed to start terminal"
             alert.informativeText = "\(error)"
             alert.alertStyle = .critical
-            alert.runModal()
+            ModalPresenter.run(alert)
             return nil
         }
     }
@@ -2144,6 +2119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func focusTerminalByShortcut(_ sender: Any?) {
         guard let event = NSApp.currentEvent else { return }
+        focusTerminal(matchingShortcutEvent: event)
+    }
+
+    /// Focuses the terminal whose focus shortcut `event` is.
+    func focusTerminal(matchingShortcutEvent event: NSEvent) {
         for (index, action) in ShortcutAction.focusActions.enumerated() where config.shortcuts.matches(action, event: event) {
             focusTerminal(at: index)
             return
@@ -2235,7 +2215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch {
                 let alert = NSAlert(error: error)
-                alert.runModal()
+                ModalPresenter.run(alert)
                 return
             }
         }
@@ -2257,7 +2237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } catch {
             let alert = NSAlert(error: error)
-            alert.runModal()
+            ModalPresenter.run(alert)
         }
     }
 
@@ -2269,7 +2249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.sendInput(result.textToPaste)
             return true
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
             return false
         }
     }
@@ -2314,7 +2294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Paste")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return ModalPresenter.run(alert) == .alertFirstButtonReturn
     }
 
     private func configureController(_ controller: TerminalController) {
@@ -2396,7 +2376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.integratedView?.noteTerminalOutputActivity(controller.id)
             }
         }
-        if config.audit.enabled {
+        if config.audit.enabled, auditKeyIsUsable() {
             let logger = TerminalAuditLogger(
                 sessionID: controller.id,
                 termEnv: config.term,
@@ -2410,6 +2390,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             try? logger.cleanupExpiredLogs(retentionDays: config.audit.retentionDays)
             controller.auditLogger = logger
+        }
+    }
+
+    private enum AuditKeyReadiness {
+        case unchecked
+        case usable
+        case unusable
+    }
+
+    private var auditKeyReadiness = AuditKeyReadiness.unchecked
+
+    /// Settles, once per launch and before the first terminal is recorded, whether the
+    /// audit key can be used. A key that earlier logs depend on and that is gone is put
+    /// to the user instead of being replaced behind their back.
+    private func auditKeyIsUsable() -> Bool {
+        switch auditKeyReadiness {
+        case .usable: return true
+        case .unusable: return false
+        case .unchecked: break
+        }
+        do {
+            _ = try AuditKeyStore.loadOrCreateKey()
+            auditKeyReadiness = .usable
+        } catch let error as AuditKeyError {
+            auditKeyReadiness = resolveLostAuditKey(error) ? .usable : .unusable
+        } catch {
+            auditKeyReadiness = .unusable
+            ModalPresenter.run(NSAlert(error: error))
+            SystemActions.terminate()
+        }
+        return auditKeyReadiness == .usable
+    }
+
+    private func resolveLostAuditKey(_ error: AuditKeyError) -> Bool {
+        let alert = NSAlert.pterm()
+        alert.alertStyle = .critical
+        alert.messageText = "Audit Log Key Unavailable"
+        let newKey: String
+        switch error {
+        case .keyMissing: newKey = "a new key"
+        case .keyMismatch: newKey = "the key now in the Keychain"
+        }
+        alert.informativeText = (error.errorDescription ?? "")
+            + " They cannot be recovered without the original key.\n\n"
+            + "Continuing marks those files as unverifiable and protects new logs with \(newKey). "
+            + "Audit logging is enabled, so pterm does not run terminals without a usable key."
+        alert.addButton(withTitle: "Mark as Unverifiable and Continue")
+        alert.addButton(withTitle: "Quit pterm")
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else {
+            SystemActions.terminate()
+            return false
+        }
+        do {
+            try AuditKeyStore.startOver(after: error)
+            _ = try AuditKeyStore.loadOrCreateKey()
+            return true
+        } catch {
+            ModalPresenter.run(NSAlert(error: error))
+            SystemActions.terminate()
+            return false
         }
     }
 
@@ -2596,7 +2636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "Restore")
                 alert.addButton(withTitle: "Don't Restore")
-                if alert.runModal() == .alertFirstButtonReturn {
+                if ModalPresenter.run(alert) == .alertFirstButtonReturn {
                     return session
                 }
                 try sessionStore.clearSession()
@@ -2693,18 +2733,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         confirm.informativeText = "Notes will be exported as plaintext so they can be imported on another Mac. Continue?"
         confirm.addButton(withTitle: "Export")
         confirm.addButton(withTitle: "Cancel")
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(confirm) == .alertFirstButtonReturn else { return }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = exportImportManager.defaultExportURL().lastPathComponent
         panel.directoryURL = exportImportManager.defaultExportURL().deletingLastPathComponent()
         panel.allowedContentTypes = [.zip]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = ModalPresenter.chooseFile(with: panel) else { return }
         do {
             try exportImportManager.exportArchive(to: url)
             showInfoAlert(title: "Export Complete", message: url.path)
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
         }
     }
 
@@ -2712,13 +2752,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let openPanel = NSOpenPanel()
         openPanel.allowedContentTypes = [.zip]
         openPanel.canChooseDirectories = false
-        guard openPanel.runModal() == .OK, let url = openPanel.url else { return }
+        guard let url = ModalPresenter.chooseFile(with: openPanel) else { return }
 
         let preview: PtermExportImportManager.ImportPreview
         do {
             preview = try exportImportManager.inspectArchive(url)
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
             return
         }
 
@@ -2731,13 +2771,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         confirm.informativeText = "Contents: \(included)\n\(overwritten)"
         confirm.addButton(withTitle: "Import")
         confirm.addButton(withTitle: "Cancel")
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(confirm) == .alertFirstButtonReturn else { return }
 
         do {
             try exportImportManager.importArchive(from: url)
             relaunchApplication()
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
         }
     }
 
@@ -3207,7 +3247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try AtomicFileWriter.write(data, to: PtermDirectories.config, permissions: 0o600)
             reloadConfigurationFromDisk(force: true)
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
         }
     }
 
@@ -3320,11 +3360,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.accessoryView = field
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+        return ModalPresenter.run(alert) == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
     @objc private func openClipboardFilesFolder(_ sender: Any?) {
-        NSWorkspace.shared.open(PtermDirectories.files)
+        SystemActions.openURL(PtermDirectories.files)
     }
 
     @objc private func clearClipboardFiles(_ sender: Any?) {
@@ -3333,11 +3373,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "All saved files under \(PtermDirectories.files.path) will be deleted."
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
         do {
             try clipboardFileStore.deleteAllStoredFiles()
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
         }
     }
 
@@ -3345,15 +3385,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert.pterm()
         alert.messageText = title
         alert.informativeText = message
-        alert.runModal()
+        ModalPresenter.run(alert)
     }
 
     private func relaunchApplication() {
-        let bundleURL = Bundle.main.bundleURL
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration)
-        NSApp.terminate(nil)
+        SystemActions.relaunch()
     }
 
     @objc func selectAll(_ sender: Any?) {
@@ -3384,6 +3420,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.showAboutWindow()
     }
 
+    /// Tells the user that the stored notes cannot be decrypted and lets them choose what
+    /// happens next. Returns true when the notes start again from empty.
+    private func resolveUnreadableNote(_ error: AppNoteError) -> Bool {
+        let alert = NSAlert.pterm()
+        alert.alertStyle = .warning
+        alert.messageText = "Notes Cannot Be Opened"
+        let cause = error == .keyMissing
+            ? "The encryption key for your notes is no longer in the Keychain, so the saved notes cannot be decrypted."
+            : "The saved notes cannot be decrypted with the key in the Keychain. The key was replaced or the file is damaged."
+        alert.informativeText = cause
+            + " They cannot be recovered without the original key.\n\n"
+            + "If you exported pterm data earlier, importing that archive restores the notes it contains. "
+            + "Starting new notes keeps the unreadable file in the pterm folder under a new name."
+        alert.addButton(withTitle: "Import Backup…")
+        alert.addButton(withTitle: "Start New Notes")
+        alert.addButton(withTitle: "Cancel")
+        switch ModalPresenter.run(alert) {
+        case .alertFirstButtonReturn:
+            importData(nil)
+            return false
+        case .alertSecondButtonReturn:
+            do {
+                try appNoteStore.setAsideUnreadableNote()
+            } catch {
+                ModalPresenter.run(NSAlert(error: error))
+                return false
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     @objc func editAppNote(_ sender: Any? = nil) {
         if let existing = appNoteEditor {
             existing.showEditorWindow()
@@ -3397,8 +3466,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let initialText: String
         do {
             initialText = try appNoteStore.loadNote() ?? ""
+        } catch let error as AppNoteError where error == .keyMissing || error == .undecryptable {
+            guard resolveUnreadableNote(error) else { return }
+            initialText = ""
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
             return
         }
         let editorController = MarkdownEditorWindowController(
@@ -3540,16 +3612,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func currentCommandModifierHeld() -> Bool {
+    /// Whether Command is held on the keyboard right now, asked when no event says so.
+    var commandModifierStateProvider: () -> Bool = {
         CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand)
+    }
+
+    private func currentCommandModifierHeld() -> Bool {
+        commandModifierStateProvider()
     }
 
     private func currentCommandIdentityHeadersVisible() -> Bool {
         currentCommandModifierHeld() && !commandIdentityHeaderSuppressedUntilCommandRelease
     }
 
-    private func setCommandIdentityHeadersVisible(_ visible: Bool) {
-        let commandHeld = currentCommandModifierHeld()
+    private func setCommandIdentityHeadersVisible(_ visible: Bool, commandHeld eventCommandHeld: Bool? = nil) {
+        let commandHeld = eventCommandHeld ?? currentCommandModifierHeld()
         terminalView?.setCommandModifierActive(commandHeld)
         terminalView?.setCommandIdentityHeaderVisible(visible)
         splitContainerView?.setCommandModifierActive(commandHeld)
@@ -3596,6 +3673,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleTerminalListChanged()
         }
     }
+
+    /// Connects the shortcuts and modifier changes the window intercepts before its views.
+    private func connectWindowEvents(of appWindow: PtermWindow) {
+        appWindow.onBackToIntegratedShortcut = { [weak self] in
+            guard let self else { return }
+            switch self.viewMode {
+            case .focused, .split:
+                self.switchToIntegrated()
+            case .integrated:
+                break
+            }
+        }
+        appWindow.onInterruptShortcut = { [weak self] in
+            self?.handleHighPriorityInterruptShortcut() ?? false
+        }
+        appWindow.onCommandModifierChange = { [weak self] isHeld in
+            guard let self else { return }
+            if !isHeld {
+                self.commandIdentityHeaderSuppressedUntilCommandRelease = false
+            }
+            // The event says whether Command is held now: it is the state this change is about.
+            self.setCommandIdentityHeadersVisible(
+                isHeld && !self.commandIdentityHeaderSuppressedUntilCommandRelease,
+                commandHeld: isHeld
+            )
+        }
+    }
+
+    private func installStatusBar() {
+        statusBarView = StatusBarView(frame: statusBarFrame())
+        statusBarView.autoresizingMask = [.width, .maxYMargin]
+        statusBarView.onBackToIntegrated = { [weak self] in
+            self?.backToIntegratedView(nil)
+        }
+        statusBarView.onOpenNote = { [weak self] in
+            self?.editAppNote()
+        }
+        contentHostView().addSubview(statusBarView)
+    }
+
+    /// Assembles the production window around injected dependencies, laid out as at launch
+    /// and showing the overview (only visible via @testable import).
+    func installProductionWindowForTesting(window: PtermWindow, renderer: MetalRenderer, manager: TerminalManager) {
+        connectWindowEvents(of: window)
+        self.window = window
+        self.renderer = renderer
+        self.manager = manager
+        window.delegate = self
+        setupWindowContentHierarchy()
+        installTitlebarBackButton()
+        installTitlebarAIRoomChatButton()
+        configureWindowAppearance()
+        installStatusBar()
+        isWindowLayoutReady = true
+        synchronizeWindowLayout(shouldPersistSession: false)
+        manager.onListChanged = { [weak self] in
+            self?.handleTerminalListChanged()
+        }
+        // Terminals that already exist belong to workspaces the window knows, as after a
+        // restored session.
+        for controller in manager.terminals {
+            ensureWorkspaceExists(named: controller.sessionSnapshot.workspaceName)
+        }
+        knownTerminalIDs = Set(manager.terminals.map(\.id))
+        switchToIntegrated()
+    }
+
+    var debugTitlebarBackButtonForTesting: NSButton? { titlebarBackButton }
+
+    /// Applies the configuration file of the profile in use, as launching does.
+    func debugReloadConfigurationForTesting() {
+        reloadConfigurationFromDisk(force: true)
+    }
+
+    var debugTitlebarAIRoomChatButtonForTesting: NSButton? { titlebarAIRoomChatButton }
+
+    /// Ends session persistence: what is scheduled or under way completes before this
+    /// returns and nothing is scheduled afterwards, so nothing writes to the profile once
+    /// the caller has taken it away.
+    func debugEndSessionPersistenceForTesting() {
+        sessionPersistenceCoordinator.flush()
+        isTerminating = true
+        sessionPersistenceQueue.sync {}
+    }
+
+    var debugStatusBarViewForTesting: StatusBarView { statusBarView }
+
+    var debugHostedContentViewForTesting: NSView { windowHostedContentView }
 
     /// Builds the production window content hierarchy and chrome on `window`
     /// (only visible via @testable import).
@@ -3661,7 +3826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func activateFromSecondaryInstance(_ notification: Notification) {
-        NSApp.activate(ignoringOtherApps: true)
+        SystemActions.activate()
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -3681,7 +3846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.addButton(withTitle: confirmTitle)
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
         manager.removeTerminal(controller)
     }
 
@@ -3698,7 +3863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.addButton(withTitle: confirmTitle)
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
         removeWorkspace(named: normalized)
     }
 
@@ -3892,12 +4057,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Failed to start \(serverName)"
         alert.informativeText = "\(error.localizedDescription)\n\nChange the port in Settings > General and try again."
         alert.alertStyle = .critical
-        alert.runModal()
+        ModalPresenter.run(alert)
     }
 
     private func terminateApplicationFromMCP() {
         guard !isTerminating else {
-            NSApp.terminate(nil)
+            SystemActions.terminate()
             return
         }
 
@@ -3911,7 +4076,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? sessionStore.markCleanShutdown()
         singleInstanceLock.release()
         stopMCPServer()
-        NSApp.terminate(nil)
+        SystemActions.terminate()
     }
 
     private func normalizedWorkspaceName(_ raw: String) -> String {
@@ -3959,14 +4124,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Cancel")
 
         while true {
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard ModalPresenter.run(alert) == .alertFirstButtonReturn else { return }
             let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 let warn = NSAlert.pterm()
                 warn.messageText = "Workspace name cannot be empty."
                 warn.alertStyle = .warning
                 warn.addButton(withTitle: "OK")
-                warn.runModal()
+                ModalPresenter.run(warn)
                 continue
             }
             let normalized = normalizedWorkspaceName(trimmed)
@@ -4257,7 +4422,7 @@ extension AppDelegate: NSWindowDelegate {
             alert.addButton(withTitle: "Quit")
             alert.addButton(withTitle: "Cancel")
 
-            if alert.runModal() == .alertSecondButtonReturn {
+            if ModalPresenter.run(alert) == .alertSecondButtonReturn {
                 return false
             }
         }
@@ -4313,6 +4478,18 @@ extension AppDelegate {
             "mcp_result_is_not_the_answer": "send_room_message returns only an acknowledgement. The real answer is injected later into the caller terminal after pterm detects the target AI's exact markers.",
             "failure_mode": "If the request is not sent with send_room_message, or if the target response omits the exact markers, the originating AI will not receive the response."
         ]
+    }
+}
+
+extension AppDelegate {
+    /// The AI room tools as their MCP server lists them (only visible via @testable import).
+    func debugAIRoomMCPToolDefinitionsForTesting() -> [MCPToolDefinition] {
+        aiRoomMCPToolDefinitions()
+    }
+
+    /// Calls an AI room tool as its MCP server does (only visible via @testable import).
+    func debugCallAIRoomMCPToolForTesting(named name: String, arguments: [String: Any]) throws -> String {
+        try callAIRoomMCPTool(named: name, arguments: arguments)
     }
 }
 

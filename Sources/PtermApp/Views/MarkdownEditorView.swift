@@ -590,7 +590,7 @@ final class MarkdownEditorWindowController: NSWindowController, NSWindowDelegate
         do {
             try saveFn(textView.string)
         } catch {
-            NSAlert(error: error).runModal()
+            ModalPresenter.run(NSAlert(error: error))
             return false
         }
         isDirty = false
@@ -626,7 +626,7 @@ final class MarkdownEditorWindowController: NSWindowController, NSWindowDelegate
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Don't Save")
         alert.addButton(withTitle: "Cancel")
-        let response = alert.runModal()
+        let response = ModalPresenter.run(alert)
         switch response {
         case .alertFirstButtonReturn:
             return save()

@@ -260,8 +260,8 @@ final class AIChatWindowController: NSWindowController, NSWindowDelegate, NSText
         let index = sender.tag
         guard messages.indices.contains(index) else { return }
         let text = messages[index].content
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        SystemActions.pasteboard.clearContents()
+        SystemActions.pasteboard.setString(text, forType: .string)
     }
 
     private func scrollToBottom() {

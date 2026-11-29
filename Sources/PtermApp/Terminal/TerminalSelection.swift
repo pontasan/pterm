@@ -34,6 +34,10 @@ struct TerminalSelection {
     /// application (headers, input boxes) and do not scroll with the selected text.
     var paintableViewportRows: Range<Int>?
 
+    /// Whether this is everything the terminal holds, as Select All makes it. Its text is
+    /// then the terminal's whole text, whatever was evicted or appended since.
+    var coversEntireBuffer = false
+
     init(anchor: GridPosition, active: GridPosition, mode: SelectionMode) {
         self.anchor = anchor
         self.active = active

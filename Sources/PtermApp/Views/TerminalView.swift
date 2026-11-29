@@ -86,7 +86,6 @@ final class TerminalView: MTKView, NSTextInputClient {
             pendingCommittedTextIntents.removeAll(keepingCapacity: false)
         }
     }
-    private var selectAllActive = false
 
     /// Keyboard handler
     private var keyboardHandler: KeyboardHandler?
@@ -1663,7 +1662,7 @@ final class TerminalView: MTKView, NSTextInputClient {
 
         let scheme = detectedLink.url.scheme?.lowercased()
         if scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(detectedLink.url)
+            SystemActions.openURL(detectedLink.url)
             return true
         }
 
@@ -1673,11 +1672,11 @@ final class TerminalView: MTKView, NSTextInputClient {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Open")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else {
+        guard ModalPresenter.run(alert) == .alertFirstButtonReturn else {
             return true
         }
 
-        NSWorkspace.shared.open(detectedLink.url)
+        SystemActions.openURL(detectedLink.url)
         return true
     }
 
@@ -1690,7 +1689,7 @@ final class TerminalView: MTKView, NSTextInputClient {
     }
 
     private func showContextMenu(with event: NSEvent) {
-        NSMenu.popUpContextMenu(buildContextMenu(), with: event, for: self)
+        ModalPresenter.popUp(buildContextMenu(), with: event, for: self)
     }
 
     private var aiChatWindowController: AIChatWindowController?
@@ -2010,14 +2009,17 @@ final class TerminalView: MTKView, NSTextInputClient {
                             protocolMode: state.protocolMode, to: controller)
             return true
         case .up:
+            // A release belongs to the press the application was told about. A press that
+            // pterm took for itself (a selection, a Command+click) has none to report.
+            guard let button = pressedMouseButton else { return false }
             guard state.mode != .x10 else { return true }
-            sendMouseReport(button: pressedMouseButton ?? mouseButtonCode(for: event) ?? 0,
+            sendMouseReport(button: button,
                             position: position, phase: .release,
                             protocolMode: state.protocolMode, to: controller)
             return true
         case .dragged:
             guard state.mode == .buttonEvent || state.mode == .anyEvent,
-                  let button = pressedMouseButton ?? mouseButtonCode(for: event) else { return false }
+                  let button = pressedMouseButton else { return false }
             sendMouseReport(button: button, position: position, phase: .drag,
                             protocolMode: state.protocolMode, to: controller)
             return true
@@ -2241,7 +2243,6 @@ final class TerminalView: MTKView, NSTextInputClient {
 
     /// Clear the current selection.
     func clearSelection() {
-        selectAllActive = false
         pendingShiftClickSelectionAnchor = nil
         applicationSelection = nil
         applicationMultiClickPosition = nil
@@ -2334,27 +2335,24 @@ final class TerminalView: MTKView, NSTextInputClient {
     /// Select all text in the terminal.
     func selectAll() {
         guard let controller = terminalController else { return }
-        selectAllActive = true
-        // selectAll uses selectAllActive flag with controller.allText(),
-        // so the selection coordinates are just visual indicators.
-        // Use global absolute rows for consistency.
-        let globalRowStart = controller.viewportRowToGlobalRow(0)
-        controller.withModel { model in
-            selection = TerminalSelection(
-                anchor: GridPosition(row: globalRowStart, col: 0),
-                active: GridPosition(row: globalRowStart + model.rows - 1, col: model.cols - 1),
-                mode: .normal
-            )
-        }
+        // Setting the selection may take the controller's write lock, so it happens after
+        // the read of the buffer has ended.
+        let extent = controller.entireBufferExtent()
+        var everything = TerminalSelection(
+            anchor: GridPosition(row: extent.firstGlobalRow, col: 0),
+            active: GridPosition(row: extent.lastGlobalRow, col: extent.cols - 1),
+            mode: .normal
+        )
+        everything.coversEntireBuffer = true
+        pendingShiftClickSelectionAnchor = nil
+        selection = everything
     }
 
     /// Get the selected text, or nil if no selection.
     func selectedText() -> String? {
         guard let controller = terminalController else { return nil }
-        if selectAllActive {
-            return controller.allText()
-        }
         if let sel = selection, !sel.isEmpty {
+            if sel.coversEntireBuffer { return controller.allText() }
             return controller.selectedText(for: sel)
         }
         return selectionHeldByApplication().map {

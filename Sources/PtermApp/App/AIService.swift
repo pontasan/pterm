@@ -331,6 +331,11 @@ enum AIService {
     ///   - aiConfig: The AI configuration controlling behavior flags.
     ///   - completion: Called on the main thread with the result.
     /// - Returns: An AIProcess handle that can be used to cancel the operation.
+    /// Answers in place of the model's command-line tool when set, so that what follows
+    /// an answer can be driven without running the tool.
+    static var invocationHandler: ((_ model: AIModelType, _ prompt: String,
+                                    _ completion: @escaping (Result<String, AIError>) -> Void) -> Void)?
+
     @discardableResult
     static func invoke(
         model: AIModelType,
@@ -339,6 +344,11 @@ enum AIService {
         aiConfig: AIConfiguration = .default,
         completion: @escaping (Result<String, AIError>) -> Void
     ) -> AIProcess? {
+        if let invocationHandler {
+            invocationHandler(model, prompt, completion)
+            return nil
+        }
+        TestProcess.forbid("running the command-line tool of \(model)")
         guard let executablePath = resolveExecutable(for: model) else {
             DispatchQueue.main.async {
                 completion(.failure(.cliNotFound(model)))

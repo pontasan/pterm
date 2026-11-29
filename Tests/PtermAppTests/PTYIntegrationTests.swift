@@ -361,6 +361,34 @@ final class PTYIntegrationTests: XCTestCase {
         XCTAssertTrue(text.contains("__PTERM_TIME__"), "shell timing output should be captured")
     }
 
+    /// A login shell started by a test must not start in the user's home: it would read
+    /// their startup files and write their history.
+    @MainActor
+    func testLoginShellOfATestProcessStartsInAHomeOfItsOwn() throws {
+        let realHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let testHome = URL(fileURLWithPath: PTY.shellHomeDirectory).standardizedFileURL.path
+        XCTAssertNotEqual(testHome, realHome)
+        XCTAssertFalse(testHome.hasPrefix(realHome + "/"), "The test home is not inside the user's home")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: testHome).appendingPathComponent(".zshrc")), Data())
+
+        try withTemporaryPtermConfig { _ in
+            let controller = TerminalController(
+                rows: 24, cols: 200, termEnv: "xterm-256color", textEncoding: .utf8,
+                scrollbackInitialCapacity: 1024 * 1024, scrollbackMaxCapacity: 1024 * 1024,
+                fontName: "Menlo", fontSize: 13
+            )
+            defer { controller.stop(waitForExit: true) }
+            try controller.start()
+            try Self.waitForTerminalText(controller, toContain: "%", timeout: 8.0)
+            // Printed by the login shell itself, with its own idea of home and working directory.
+            controller.sendInput("printf 'HOME=<%s> PWD=<%s> ZDOT=<%s>\\n' \"$HOME\" \"$PWD\" \"${ZDOTDIR-unset}\"\n")
+            try Self.waitForTerminalText(controller, toContain: "ZDOT=<unset>", timeout: 8.0)
+            let text = controller.allText().replacingOccurrences(of: "\n", with: "")
+            XCTAssertTrue(text.contains("HOME=<\(PTY.shellHomeDirectory)>"), text)
+            XCTAssertFalse(text.contains("HOME=<\(realHome)>"), text)
+        }
+    }
+
     @MainActor
     func testTerminalControllerRealPTYKittenBenchmarkCompletes() throws {
         guard let kittenPath = Self.findExecutable(named: "kitten") else {
@@ -460,23 +488,11 @@ final class PTYIntegrationTests: XCTestCase {
             )
 
             let doneMarker = "__PTERM_KITTEN_R100_DONE__"
-            let exitExpectation = expectation(description: "controller-exit-kitten-benchmark-r100")
-            let completionExpectation = expectation(description: "controller-kitten-r100-completion-visible")
             var exited = false
-            var sawCompletion = false
+            var lastOutputActivity = Date()
 
-            controller.onExit = {
-                guard !exited else { return }
-                exited = true
-                exitExpectation.fulfill()
-            }
-            controller.onOutputActivity = {
-                let text = controller.allText()
-                if !sawCompletion, (text.contains("Results:") || text.contains(doneMarker)) {
-                    sawCompletion = true
-                    completionExpectation.fulfill()
-                }
-            }
+            controller.onExit = { exited = true }
+            controller.onOutputActivity = { lastOutputActivity = Date() }
 
             try controller.start()
             try Self.waitForTerminalText(controller, toContain: "%", timeout: 8.0)
@@ -486,8 +502,29 @@ final class PTYIntegrationTests: XCTestCase {
                 + "exit\n"
             )
 
-            wait(for: [completionExpectation, exitExpectation], timeout: 180.0)
+            // The shell exits only after the benchmark and the marker, so its exit is the
+            // completion signal. Reading the whole buffer on every chunk of output instead
+            // would hold the terminal's lock against the parser for most of the run and
+            // make the test measure its own polling.
+            //
+            // How long a hundred repetitions take depends on the build and the machine, so
+            // a hang is recognised by the output stopping, not by the total time.
+            let stallLimit: TimeInterval = 30.0
+            lastOutputActivity = Date()
+            while !exited {
+                let stalledFor = Date().timeIntervalSince(lastOutputActivity)
+                guard stalledFor < stallLimit else {
+                    XCTFail("benchmark produced no output for \(Int(stalledFor)) seconds. terminal tail=\(String(controller.allText().suffix(500)))")
+                    break
+                }
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
             drainMainQueue(testCase: self, timeout: 3.0)
+            let terminalText = controller.allText()
+            XCTAssertTrue(
+                terminalText.contains(doneMarker),
+                "benchmark command should complete. terminal tail=\(String(terminalText.suffix(500)))"
+            )
             controller.stop(waitForExit: true)
             drainMainQueue(testCase: self, timeout: 3.0)
 

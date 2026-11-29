@@ -12000,6 +12000,67 @@ final class AppKitComponentTests: XCTestCase {
         }
     }
 
+    /// Selecting everything while an application tracks the mouse starts following the
+    /// application's text, which takes the controller's write lock. It must not be reached
+    /// from inside a read of the model: the main thread would wait for itself forever.
+    func testTerminalViewSelectAllWhileApplicationTracksMouseSelectsAndCopiesEverything() throws {
+        let renderer = try makeRendererOrSkip()
+        let controller = TerminalController(
+            rows: 4,
+            cols: 12,
+            termEnv: "xterm-256color",
+            textEncoding: .utf8,
+            scrollbackInitialCapacity: 4096,
+            scrollbackMaxCapacity: 4096,
+            fontName: "Menlo",
+            fontSize: 13
+        )
+        let scrollView = TerminalScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 180), renderer: renderer)
+        let view = try XCTUnwrap(scrollView.terminalView)
+        view.terminalController = controller
+        controller.debugProcessPTYOutputForTesting(Data("first\r\nsecond\u{1B}[?1002h\u{1B}[?1006h".utf8))
+        XCTAssertTrue(controller.applicationOwnsScrolling)
+
+        view.selectAll()
+
+        let extent = controller.entireBufferExtent()
+        let selection = try XCTUnwrap(view.selection)
+        XCTAssertEqual(selection.anchor, GridPosition(row: extent.firstGlobalRow, col: 0))
+        XCTAssertEqual(selection.active, GridPosition(row: extent.lastGlobalRow, col: extent.cols - 1))
+        XCTAssertEqual(view.selectedText(), controller.allText())
+        XCTAssertTrue(try XCTUnwrap(view.selectedText()).contains("first\nsecond"))
+
+        view.clearSelection()
+        XCTAssertNil(view.selection)
+    }
+
+    func testTerminalViewSelectAllOnPlainShellSelectsAndCopiesEverything() throws {
+        let renderer = try makeRendererOrSkip()
+        let controller = TerminalController(
+            rows: 4,
+            cols: 12,
+            termEnv: "xterm-256color",
+            textEncoding: .utf8,
+            scrollbackInitialCapacity: 4096,
+            scrollbackMaxCapacity: 4096,
+            fontName: "Menlo",
+            fontSize: 13
+        )
+        let scrollView = TerminalScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 180), renderer: renderer)
+        let view = try XCTUnwrap(scrollView.terminalView)
+        view.terminalController = controller
+        controller.debugProcessPTYOutputForTesting(Data("first\r\nsecond".utf8))
+        XCTAssertFalse(controller.applicationOwnsScrolling)
+
+        view.selectAll()
+
+        let extent = controller.entireBufferExtent()
+        let selection = try XCTUnwrap(view.selection)
+        XCTAssertEqual(selection.anchor, GridPosition(row: extent.firstGlobalRow, col: 0))
+        XCTAssertEqual(selection.active, GridPosition(row: extent.lastGlobalRow, col: extent.cols - 1))
+        XCTAssertEqual(view.selectedText(), controller.allText())
+    }
+
     func testTerminalViewPreciseWheelMouseReportingDoesNotLetOldDirectionRemainderBlockReverseScroll() throws {
         let renderer = try makeRendererOrSkip()
         let controller = TerminalController(
@@ -13626,17 +13687,15 @@ final class AppKitComponentTests: XCTestCase {
     ) throws {
         AlertRunModalSwizzler.response = response
         AlertRunModalSwizzler.capturedAlert = nil
-        let originalMethod = try XCTUnwrap(class_getInstanceMethod(NSAlert.self, #selector(NSAlert.runModal)))
-        let originalIMP = method_getImplementation(originalMethod)
-        let block: @convention(block) (NSAlert) -> NSApplication.ModalResponse = { alert in
+        // The application presents every alert through ModalPresenter, so the answer is
+        // scripted at that seam instead of by replacing NSAlert's implementation.
+        let originalHandler = ModalPresenter.alertHandler
+        ModalPresenter.alertHandler = { alert in
             AlertRunModalSwizzler.capturedAlert = alert
             return AlertRunModalSwizzler.response
         }
-        let replacementIMP = imp_implementationWithBlock(block)
-        method_setImplementation(originalMethod, replacementIMP)
         defer {
-            method_setImplementation(originalMethod, originalIMP)
-            imp_removeBlock(replacementIMP)
+            ModalPresenter.alertHandler = originalHandler
             AlertRunModalSwizzler.response = .abort
             AlertRunModalSwizzler.capturedAlert = nil
         }

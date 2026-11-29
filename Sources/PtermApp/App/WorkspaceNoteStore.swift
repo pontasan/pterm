@@ -34,18 +34,40 @@ final class AppNoteStore {
         }
 
         let data = try Data(contentsOf: url)
-        let key = try loadOrCreateKey()
-        let plaintext = try decrypt(data, using: key)
+        // A stored note was encrypted with a key that already existed. Creating a key
+        // here would only hide that the one the note needs is gone.
+        guard let key = try loadExistingKey() else {
+            throw AppNoteError.keyMissing
+        }
+        let plaintext: Data
+        do {
+            plaintext = try decrypt(data, using: key)
+        } catch {
+            throw AppNoteError.undecryptable
+        }
         guard let note = String(data: plaintext, encoding: .utf8) else {
-            throw AppNoteError.invalidFormat
+            throw AppNoteError.undecryptable
         }
         return note
+    }
+
+    /// Moves a stored note that can no longer be decrypted out of the way and returns
+    /// where it was kept, so that notes can start again without destroying it.
+    @discardableResult
+    func setAsideUnreadableNote() throws -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "note.unreadable-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(8)).enc"
+        let destination = rootDirectory.appendingPathComponent(name)
+        try fileManager.moveItem(at: noteURL, to: destination)
+        return destination
     }
 
     func saveNote(_ note: String) throws {
         try fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
-        let key = try loadOrCreateKey()
+        let key = try keyForWriting()
         let ciphertext = try encrypt(Data(note.utf8), using: key)
         try AtomicFileWriter.write(ciphertext, to: noteURL, permissions: 0o600)
     }
@@ -54,66 +76,74 @@ final class AppNoteStore {
         try loadNote()
     }
 
+    /// Replaces the stored note with one taken from an export. A stored note that cannot
+    /// be decrypted is kept aside rather than overwritten, because the import is then the
+    /// way out of losing its key.
     func importTransferredNote(_ note: String) throws {
+        do {
+            _ = try loadNote()
+        } catch AppNoteError.keyMissing, AppNoteError.undecryptable {
+            try setAsideUnreadableNote()
+        }
         try saveNote(note)
     }
 
     func exportEncryptionKey() throws -> Data {
-        try loadOrCreateKey()
+        try keyForWriting()
     }
 
     func importEncryptionKey(_ key: Data) throws {
         guard key.count == Constants.keyLength else {
             throw AppNoteError.invalidKeyLength
         }
-        let deleteQuery: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: Constants.service,
-            kSecAttrAccount: Constants.account
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
-        let add: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: Constants.service,
-            kSecAttrAccount: Constants.account,
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData: key
-        ]
-        let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw AppNoteError.keychain(status)
+        do {
+            try ProfileSecretStore.delete(Self.keyItem)
+            try ProfileSecretStore.add(Self.keyItem, key)
+        } catch {
+            throw Self.noteError(for: error)
         }
         cachedKey = key
+    }
+
+    private static let keyItem = ProfileSecretStore.Item(service: Constants.service, account: Constants.account)
+
+    private static func noteError(for error: Error) -> Error {
+        if case ProfileSecretStore.Failure.keychain(let status) = error {
+            return AppNoteError.keychain(status)
+        }
+        return error
     }
 
     private var noteURL: URL {
         rootDirectory.appendingPathComponent(Constants.noteFileName)
     }
 
-    private func loadOrCreateKey() throws -> Data {
+    private func loadExistingKey() throws -> Data? {
         if let cachedKey {
             return cachedKey
         }
-
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: Constants.service,
-            kSecAttrAccount: Constants.account,
-            kSecReturnData: true,
-            kSecMatchLimit: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let data = item as? Data {
-            guard data.count == Constants.keyLength else {
-                throw AppNoteError.invalidKeyLength
-            }
-            cachedKey = data
-            return data
+        let stored: Data?
+        do {
+            stored = try ProfileSecretStore.load(Self.keyItem)
+        } catch {
+            throw Self.noteError(for: error)
         }
-        if status != errSecItemNotFound {
-            throw AppNoteError.keychain(status)
+        guard let stored else { return nil }
+        guard stored.count == Constants.keyLength else {
+            throw AppNoteError.invalidKeyLength
+        }
+        cachedKey = stored
+        return stored
+    }
+
+    /// The key to encrypt with. A key is created only when there is no stored note: a
+    /// stored note without its key has to be resolved by the user, not overwritten.
+    private func keyForWriting() throws -> Data {
+        if let existing = try loadExistingKey() {
+            return existing
+        }
+        guard !hasStoredNote() else {
+            throw AppNoteError.keyMissing
         }
 
         var key = Data(count: Constants.keyLength)
@@ -124,16 +154,10 @@ final class AppNoteStore {
             throw AppNoteError.randomFailure
         }
 
-        let add: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: Constants.service,
-            kSecAttrAccount: Constants.account,
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData: key
-        ]
-        let addStatus = SecItemAdd(add as CFDictionary, nil)
-        guard addStatus == errSecSuccess else {
-            throw AppNoteError.keychain(addStatus)
+        do {
+            try ProfileSecretStore.add(Self.keyItem, key)
+        } catch {
+            throw Self.noteError(for: error)
         }
         cachedKey = key
         return key
@@ -203,10 +227,36 @@ final class AppNoteStore {
     }
 }
 
-enum AppNoteError: Error {
+enum AppNoteError: Error, Equatable {
     case keychain(OSStatus)
     case crypto(CCCryptorStatus)
     case invalidFormat
     case invalidKeyLength
     case randomFailure
+    /// A note is stored but the key it was encrypted with is not in the key store.
+    case keyMissing
+    /// A note is stored but the key in the key store does not decrypt it.
+    case undecryptable
+}
+
+extension AppNoteError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .keychain(let status):
+            let detail = SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"
+            return "The Keychain could not be used for the notes key: \(detail)"
+        case .crypto(let status):
+            return "The notes could not be encrypted (CommonCrypto status \(status))."
+        case .invalidFormat:
+            return "The stored notes file is not in the pterm notes format."
+        case .invalidKeyLength:
+            return "The notes key in the Keychain has an unexpected length."
+        case .randomFailure:
+            return "Secure random data for the notes could not be generated."
+        case .keyMissing:
+            return "The encryption key for the stored notes is no longer in the Keychain."
+        case .undecryptable:
+            return "The stored notes cannot be decrypted with the key in the Keychain."
+        }
+    }
 }

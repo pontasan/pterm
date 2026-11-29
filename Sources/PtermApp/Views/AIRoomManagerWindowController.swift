@@ -319,8 +319,8 @@ final class AIRoomManagerWindowController: NSWindowController, NSWindowDelegate 
     }
 
     @objc private func copyPasswordClicked(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(password, forType: .string)
+        SystemActions.pasteboard.clearContents()
+        SystemActions.pasteboard.setString(password, forType: .string)
     }
 
     @objc private func regeneratePasswordClicked(_ sender: Any?) {

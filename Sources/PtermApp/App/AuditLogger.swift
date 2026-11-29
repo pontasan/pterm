@@ -363,24 +363,201 @@ final class TerminalAuditLogger {
     }
 }
 
+/// Tells whether a log was written with a given key, from the log alone.
+enum AuditLogVerifier {
+    enum Verdict: Equatable {
+        case sameKey
+        case differentKey
+        /// The log holds nothing a key could be checked against yet: it is empty, cut
+        /// short, or unencrypted with fewer events than one authentication interval.
+        case undetermined
+    }
+
+    static func check(_ url: URL, key: SymmetricKey) throws -> Verdict {
+        try TerminalAuditLogger.keyVerdict(forLogAt: url, key: key)
+    }
+}
+
+extension TerminalAuditLogger {
+    private static let authenticationMarker = Data(#""h","hmac-sha256:"#.utf8)
+
+    fileprivate static func keyVerdict(forLogAt url: URL, key: SymmetricKey) throws -> AuditLogVerifier.Verdict {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let head = try handle.read(upToCount: EncryptionFrame.headerLength) ?? Data()
+        if head.count >= EncryptionFrame.magic.count, head.prefix(EncryptionFrame.magic.count) == EncryptionFrame.magic {
+            return try encryptedKeyVerdict(head: head, rest: handle, key: key)
+        }
+        return try plaintextKeyVerdict(head: head, rest: handle, key: key)
+    }
+
+    /// An encrypted log starts with the frame of its header line, which decrypts to a
+    /// JSON object under the right key and to padding errors or noise under any other.
+    private static func encryptedKeyVerdict(head: Data, rest handle: FileHandle, key: SymmetricKey) throws -> AuditLogVerifier.Verdict {
+        guard head.count == EncryptionFrame.headerLength else { return .undetermined }
+        let ivStart = head.startIndex + EncryptionFrame.magic.count
+        let iv = head.subdata(in: ivStart..<(ivStart + EncryptionFrame.ivLength))
+        let bodyLength = head.suffix(MemoryLayout<UInt32>.size).reduce(0) { ($0 << 8) | Int($1) }
+        guard bodyLength > 0 else { return .differentKey }
+        let body = try handle.read(upToCount: bodyLength) ?? Data()
+        guard body.count == bodyLength else { return .undetermined }
+        let keyData = key.withUnsafeBytes { Data($0) }
+        guard let plaintext = try? decryptChunk(body, key: keyData, iv: iv),
+              plaintext.first == UInt8(ascii: "{"), plaintext.last == 0x0A else {
+            return .differentKey
+        }
+        return .sameKey
+    }
+
+    /// An unencrypted log carries an HMAC line over the event lines written since the
+    /// header or the previous HMAC line. The first one settles the question.
+    private static func plaintextKeyVerdict(head: Data, rest handle: FileHandle, key: SymmetricKey) throws -> AuditLogVerifier.Verdict {
+        var pending = head
+        var authenticated = Data()
+        while true {
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let line = pending.subdata(in: pending.startIndex..<(newline + 1))
+                pending.removeSubrange(pending.startIndex...newline)
+                if line.first == UInt8(ascii: "{") {
+                    authenticated.removeAll(keepingCapacity: true)
+                } else if let recorded = recordedAuthenticationCode(in: line) {
+                    let expected = HMAC<SHA256>.authenticationCode(for: authenticated, using: key)
+                        .map { String(format: "%02x", $0) }.joined()
+                    return recorded == expected ? .sameKey : .differentKey
+                } else {
+                    authenticated.append(line)
+                }
+            }
+            guard let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
+                return .undetermined
+            }
+            pending.append(chunk)
+        }
+    }
+
+    private static func recordedAuthenticationCode(in line: Data) -> String? {
+        guard let comma = line.firstIndex(of: UInt8(ascii: ",")) else { return nil }
+        let afterComma = line[(comma + 1)...]
+        guard afterComma.starts(with: authenticationMarker) else { return nil }
+        let code = afterComma.dropFirst(authenticationMarker.count).prefix { $0 != UInt8(ascii: "\"") }
+        return String(decoding: code, as: UTF8.self)
+    }
+}
+
+/// Why the audit key cannot be used as it is.
+enum AuditKeyError: Error, Equatable {
+    /// Earlier logs exist but the key that protects them is not in the key store.
+    case keyMissing(earlierLogs: [URL])
+    /// The key in the key store is not the one earlier logs were written with.
+    case keyMismatch(earlierLogs: [URL])
+}
+
+extension AuditKeyError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .keyMissing(let logs):
+            return "The audit log key is no longer in the Keychain. \(logs.count) earlier log file(s) can no longer be decrypted or verified."
+        case .keyMismatch(let logs):
+            return "The audit log key in the Keychain is not the one \(logs.count) earlier log file(s) were written with. They can no longer be decrypted or verified."
+        }
+    }
+}
+
+/// Owns the key that encrypts and authenticates a profile's audit logs.
+///
+/// The key lives in the profile's key store, apart from the logs. A record of which key
+/// the logs belong to lives with the logs, so that losing or replacing the key is noticed
+/// instead of being papered over by a freshly generated one: logs that silently stop
+/// being verifiable are worth nothing as an audit trail.
 enum AuditKeyStore {
     private static let keychainService = "com.pterm.audit"
     private static let keychainAccount = "encryption-key"
     private static let keyLength = 32
+    private static let keyIdentityFileName = ".key-id"
+    private static let keyIdentityMessage = Data("pterm.audit.key-id".utf8)
+    private static let logExtension = "cast"
+    /// Marks a log whose key is gone. Such a file is never appended to or verified again.
+    static let unverifiableSuffix = ".unverifiable.cast"
 
+    private static let cacheLock = NSLock()
+    private static var cachedKeys: [String: SymmetricKey] = [:]
+
+    /// The key for the profile in use. Creates one only for a profile that has no audit
+    /// history; throws `AuditKeyError` when earlier logs depend on a key that is not there.
     static func loadOrCreateKey() throws -> SymmetricKey {
+        let profile = PtermDirectories.base.path
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = cachedKeys[profile] {
+            return cached
+        }
+        let key = try resolveKey()
+        cachedKeys[profile] = key
+        return key
+    }
+
+    /// Accepts that the logs named by `error` are lost to verification: marks them as
+    /// unverifiable, and makes the key in the key store (a new one if there is none) the
+    /// key of every log written from now on.
+    static func startOver(after error: AuditKeyError) throws {
+        let logs: [URL]
+        switch error {
+        case .keyMissing(let earlier), .keyMismatch(let earlier):
+            logs = earlier
+        }
+        for log in logs {
+            let marked = log.deletingLastPathComponent().appendingPathComponent(
+                String(log.lastPathComponent.dropLast(logExtension.count + 1)) + unverifiableSuffix
+            )
+            try FileManager.default.moveItem(at: log, to: marked)
+        }
+        let key: SymmetricKey
+        if let existing = try loadKeyFromKeychain() {
+            key = existing
+        } else {
+            key = try createKey()
+        }
+        try writeKeyIdentity(of: key)
+    }
+
+    private static func resolveKey() throws -> SymmetricKey {
         // Migration: if the old .key file exists, import it into Keychain and securely delete the file
         let legacyURL = PtermDirectories.audit.appendingPathComponent(".key")
         if FileManager.default.fileExists(atPath: legacyURL.path) {
             try migrateLegacyKeyFile(at: legacyURL)
         }
 
-        // Try to load from Keychain
-        if let existingKey = try loadKeyFromKeychain() {
-            return existingKey
+        let recordedIdentity = try readKeyIdentity()
+        let logs = try verifiableLogFiles()
+
+        guard let key = try loadKeyFromKeychain() else {
+            guard recordedIdentity == nil, logs.isEmpty else {
+                throw AuditKeyError.keyMissing(earlierLogs: logs)
+            }
+            let key = try createKey()
+            try writeKeyIdentity(of: key)
+            return key
         }
 
-        // Generate a new key and store in Keychain
+        if let recordedIdentity {
+            guard recordedIdentity == identity(of: key) else {
+                throw AuditKeyError.keyMismatch(earlierLogs: logs)
+            }
+            return key
+        }
+
+        // Logs from before key identities were recorded: the logs themselves say whether
+        // this is their key.
+        let foreign = try logs.filter { try AuditLogVerifier.check($0, key: key) == .differentKey }
+        guard foreign.isEmpty else {
+            throw AuditKeyError.keyMismatch(earlierLogs: foreign)
+        }
+        try writeKeyIdentity(of: key)
+        return key
+    }
+
+    private static func createKey() throws -> SymmetricKey {
         var bytes = [UInt8](repeating: 0, count: keyLength)
         let result = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         guard result == errSecSuccess else {
@@ -391,25 +568,53 @@ enum AuditKeyStore {
         return SymmetricKey(data: keyData)
     }
 
+    private static func identity(of key: SymmetricKey) -> String {
+        HMAC<SHA256>.authenticationCode(for: keyIdentityMessage, using: key)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static var keyIdentityURL: URL {
+        PtermDirectories.audit.appendingPathComponent(keyIdentityFileName)
+    }
+
+    private static func readKeyIdentity() throws -> String? {
+        let url = keyIdentityURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func writeKeyIdentity(of key: SymmetricKey) throws {
+        try FileManager.default.createDirectory(at: PtermDirectories.audit, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try AtomicFileWriter.write(Data(identity(of: key).utf8), to: keyIdentityURL, permissions: 0o600)
+    }
+
+    /// Every log of the profile that has not been marked as unverifiable, oldest path first.
+    private static func verifiableLogFiles() throws -> [URL] {
+        let root = PtermDirectories.audit
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        var logs: [URL] = []
+        for case let url as URL in enumerator {
+            guard url.pathExtension == logExtension,
+                  !url.lastPathComponent.hasSuffix(unverifiableSuffix),
+                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                continue
+            }
+            logs.append(url)
+        }
+        return logs.sorted { $0.path < $1.path }
+    }
+
+    private static let keyItem = ProfileSecretStore.Item(service: keychainService, account: keychainAccount)
+
     private static func loadKeyFromKeychain() throws -> SymmetricKey? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        if status == errSecItemNotFound {
-            return nil
-        }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
-                          userInfo: [NSLocalizedDescriptionKey: "Failed to read audit key from Keychain (status: \(status))"])
-        }
+        guard let data = try ProfileSecretStore.load(keyItem) else { return nil }
         guard data.count == keyLength else {
             throw CocoaError(.fileReadCorruptFile)
         }
@@ -417,19 +622,7 @@ enum AuditKeyStore {
     }
 
     private static func storeKeyInKeychain(_ keyData: Data) throws {
-        let attributes: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecValueData as String: keyData
-        ]
-
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
-                          userInfo: [NSLocalizedDescriptionKey: "Failed to store audit key in Keychain (status: \(status))"])
-        }
+        try ProfileSecretStore.add(keyItem, keyData)
     }
 
     private static func migrateLegacyKeyFile(at url: URL) throws {
@@ -454,18 +647,12 @@ enum AuditKeyStore {
         try? fm.removeItem(at: url)
     }
 
-    /// Delete the key from Keychain. Intended for testing teardown only.
-    static func deleteKeyFromKeychain() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status),
-                          userInfo: [NSLocalizedDescriptionKey: "Failed to delete audit key from Keychain (status: \(status))"])
-        }
+    /// Deletes the key of the profile in use.
+    static func deleteKey() throws {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedKeys[PtermDirectories.base.path] = nil
+        try ProfileSecretStore.delete(keyItem)
     }
 }
 
