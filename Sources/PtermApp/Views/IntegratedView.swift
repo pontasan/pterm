@@ -1,11 +1,61 @@
 import AppKit
 import MetalKit
 
+/// Scroller that tracks whether the user is actively dragging its knob or clicking its track.
+final class OverviewScroller: NSScroller {
+    private(set) var isTrackingMouse = false
+
+    override class var isCompatibleWithOverlayScrollers: Bool { self == OverviewScroller.self }
+
+    override func mouseDown(with event: NSEvent) {
+        isTrackingMouse = true
+        defer { isTrackingMouse = false }
+        super.mouseDown(with: event)
+    }
+}
+
 /// Transparent NSScrollView overlay that provides native macOS scrollbar behavior.
 /// Only intercepts events targeting the scrollers; all other events pass through
 /// to the view below (IntegratedView).
 final class ScrollbarOverlayView: NSScrollView {
+    var onScrollWheel: ((NSEvent) -> Void)?
+    private(set) var isResizingOverlay = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        verticalScroller = OverviewScroller()
+        scrollerStyle = .overlay
+        verticalScroller?.knobStyle = .light
+        drawsBackground = false
+        borderType = .noBorder
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not implemented")
+    }
+
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    var isUserDraggingScroller: Bool {
+        (verticalScroller as? OverviewScroller)?.isTrackingMouse ?? false
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        isResizingOverlay = true
+        defer { isResizingOverlay = false }
+        super.setFrameSize(newSize)
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        isResizingOverlay = true
+        defer { isResizingOverlay = false }
+        super.resizeSubviews(withOldSize: oldSize)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         // Let scrollers handle their own events (hover expand, knob drag, etc.)
@@ -14,11 +64,20 @@ final class ScrollbarOverlayView: NSScrollView {
         // Pass through everything else to views below
         return nil
     }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let onScrollWheel {
+            onScrollWheel(event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 }
 
 /// Flipped NSView used as the documentView inside the scroll overlay.
 final class ScrollDocumentView: NSView {
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 }
 
 /// Displays all terminal sessions as a grid of live thumbnails.
@@ -119,11 +178,19 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     private struct CachedDecorationVertices {
         let overlay: [Float]
+        let postOverlay: [Float]
         let circle: [Float]
         let icon: [Float]
 
+        init(overlay: [Float], postOverlay: [Float] = [], circle: [Float], icon: [Float]) {
+            self.overlay = overlay
+            self.postOverlay = postOverlay
+            self.circle = circle
+            self.icon = icon
+        }
+
         var byteCount: Int {
-            (overlay.count + circle.count + icon.count) * MemoryLayout<Float>.stride
+            (overlay.count + postOverlay.count + circle.count + icon.count) * MemoryLayout<Float>.stride
         }
     }
 
@@ -304,6 +371,8 @@ final class IntegratedView: MTKView, NSDraggingSource {
     func clearSelection() {
         selectedTerminals.removeAll()
         selectionCommitTrigger = nil
+        isShiftDown = false
+        isCommandDown = false
         setNeedsDisplay(bounds)
     }
 
@@ -405,16 +474,30 @@ final class IntegratedView: MTKView, NSDraggingSource {
     /// Name of the workspace whose close button is hovered
     private var hoveredWorkspaceClose: String?
 
-    /// Stored frame for the add button (updated each draw)
+    private enum MouseDownTerminalRegion {
+        case thumbnail(thumbnailFrame: NSRect)
+        case titleBar
+    }
+
+    /// Stored frame for the add button (kept in sync with bounds and each draw)
     private var addWorkspaceButtonFrame: NSRect = .zero
     private var cachedWorkspaceLayouts: [WorkspaceLayout] = []
     private var mouseDownPoint: NSPoint?
     private var mouseDownTerminal: TerminalController?
+    private var mouseDownTerminalRegion: MouseDownTerminalRegion?
     private var mouseDownWorkspace: String?
 
-    /// Vertical scroll state
+    /// Vertical scroll state (single source of truth; companionScrollView mirrors this)
     private var scrollOffset: CGFloat = 0
     private var totalContentHeight: CGFloat = 0
+    private var isSyncingCompanionScrollView = false
+    private var lastObservedCompanionClipOriginY: CGFloat?
+    private static let wheelLineScrollPoints: CGFloat = 24
+    private static let headerDragThreshold: CGFloat = 6
+
+    private static func thumbnailDragThreshold(for thumbnailSize: NSSize) -> CGFloat {
+        min(24.0, max(14.0, min(thumbnailSize.width, thumbnailSize.height) * 0.15))
+    }
 
     /// Drag reorder callbacks
     var onReorderTerminal: ((TerminalController, String, Int) -> Void)?
@@ -862,7 +945,22 @@ final class IntegratedView: MTKView, NSDraggingSource {
         return cachedFlattenedThumbnails.first(where: { $0.controller.id == controllerID })?.thumbnail.size
     }
 
+    struct DebugRenderedPixelStats {
+        let pixelCount: Int
+        let opaquePixelCount: Int
+        let brightPixelCount: Int
+        let maxRed: UInt8
+        let maxGreen: UInt8
+        let maxBlue: UInt8
+        let maxAlpha: UInt8
+        let bottomRightRGBA: (r: UInt8, g: UInt8, b: UInt8, a: UInt8)
+    }
+
     func debugRenderedOverviewOpaquePixelCount(in rect: NSRect) -> Int? {
+        debugRenderedOverviewPixelStats(in: rect)?.opaquePixelCount
+    }
+
+    func debugRenderedOverviewPixelStats(in rect: NSRect) -> DebugRenderedPixelStats? {
         syncScaleFactorIfNeeded()
         let drawableSize = self.drawableSize
         guard drawableSize.width > 0,
@@ -885,7 +983,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-        return debugOpaquePixelCount(in: texture, clippedTo: rect, scaleFactor: Float(renderer.glyphAtlas.scaleFactor))
+        return debugPixelStats(in: texture, clippedTo: rect, scaleFactor: Float(renderer.glyphAtlas.scaleFactor))
     }
 
     func debugEnsureLayoutCache() {
@@ -972,6 +1070,10 @@ final class IntegratedView: MTKView, NSDraggingSource {
     }
 
     private func debugOpaquePixelCount(in texture: MTLTexture, clippedTo rect: NSRect?, scaleFactor: Float) -> Int? {
+        debugPixelStats(in: texture, clippedTo: rect, scaleFactor: scaleFactor)?.opaquePixelCount
+    }
+
+    private func debugPixelStats(in texture: MTLTexture, clippedTo rect: NSRect?, scaleFactor: Float) -> DebugRenderedPixelStats? {
         let bytesPerRow = texture.width * 4
         var bytes = [UInt8](repeating: 0, count: bytesPerRow * texture.height)
         texture.getBytes(
@@ -980,7 +1082,6 @@ final class IntegratedView: MTKView, NSDraggingSource {
             from: MTLRegionMake2D(0, 0, texture.width, texture.height),
             mipmapLevel: 0
         )
-        var opaquePixels = 0
         let clippedRect: NSRect
         if let rect {
             clippedRect = rect
@@ -991,19 +1092,68 @@ final class IntegratedView: MTKView, NSDraggingSource {
         let endX = min(texture.width, Int(ceil(clippedRect.maxX * CGFloat(scaleFactor))))
         let startY = max(0, Int(floor(clippedRect.minY * CGFloat(scaleFactor))))
         let endY = min(texture.height, Int(ceil(clippedRect.maxY * CGFloat(scaleFactor))))
-        guard startX < endX, startY < endY else { return 0 }
+        guard startX < endX, startY < endY else {
+            return DebugRenderedPixelStats(
+                pixelCount: 0,
+                opaquePixelCount: 0,
+                brightPixelCount: 0,
+                maxRed: 0,
+                maxGreen: 0,
+                maxBlue: 0,
+                maxAlpha: 0,
+                bottomRightRGBA: (0, 0, 0, 0)
+            )
+        }
+
+        var pixelCount = 0
+        var opaquePixels = 0
+        var brightPixels = 0
+        var maxR: UInt8 = 0
+        var maxG: UInt8 = 0
+        var maxB: UInt8 = 0
+        var maxA: UInt8 = 0
 
         for y in startY..<endY {
-            var index = y * bytesPerRow + startX * 4 + 3
+            var index = y * bytesPerRow + startX * 4
             let rowEnd = y * bytesPerRow + endX * 4
             while index < rowEnd {
-                if bytes[index] > 8 {
+                // MTLPixelFormat.bgra8Unorm_srgb stores channels in B, G, R, A order.
+                let b = bytes[index]
+                let g = bytes[index + 1]
+                let r = bytes[index + 2]
+                let a = bytes[index + 3]
+                pixelCount += 1
+                if a > 8 {
                     opaquePixels += 1
+                    if max(r, max(g, b)) > 64 {
+                        brightPixels += 1
+                    }
                 }
+                maxR = max(maxR, r)
+                maxG = max(maxG, g)
+                maxB = max(maxB, b)
+                maxA = max(maxA, a)
                 index += 4
             }
         }
-        return opaquePixels
+
+        let brOffset = (endY - 1) * bytesPerRow + (endX - 1) * 4
+        let bottomRight = (
+            r: bytes[brOffset + 2],
+            g: bytes[brOffset + 1],
+            b: bytes[brOffset],
+            a: bytes[brOffset + 3]
+        )
+        return DebugRenderedPixelStats(
+            pixelCount: pixelCount,
+            opaquePixelCount: opaquePixels,
+            brightPixelCount: brightPixels,
+            maxRed: maxR,
+            maxGreen: maxG,
+            maxBlue: maxB,
+            maxAlpha: maxA,
+            bottomRightRGBA: bottomRight
+        )
     }
 
     private func debugMaximumAlpha(in texture: MTLTexture) -> UInt8? {
@@ -1093,6 +1243,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
         self.layer?.backgroundColor = NSColor.clear.cgColor
         applyRenderTargetColorSpace()
         self.registerForDraggedTypes([.string, Self.terminalPasteboardType, Self.workspacePasteboardType])
+        self.addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
 
         updateTrackingArea()
     }
@@ -1115,7 +1266,16 @@ final class IntegratedView: MTKView, NSDraggingSource {
     }
 
     override var isOpaque: Bool { false }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            hideTooltip()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     // MARK: - Multi-Display Support
 
@@ -1137,6 +1297,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     func applyAppearanceSettings() {
         clearColor = Self.overviewBackgroundClearColor()
+        decorationVertexCache.removeAll()
         setNeedsDisplay(bounds)
     }
 
@@ -1192,6 +1353,10 @@ final class IntegratedView: MTKView, NSDraggingSource {
         idleBufferReleaseTimer = nil
         let activeTerminalIDs = Set(manager.terminals.map(\.id))
         selectedTerminals.formIntersection(activeTerminalIDs)
+        if let downTerminal = mouseDownTerminal, !activeTerminalIDs.contains(downTerminal.id) {
+            mouseDownTerminal = nil
+            mouseDownTerminalRegion = nil
+        }
         if activeTerminalIDs.isEmpty {
             cachedCPUStatusByTerminalID.removeAll()
             textVertexCache.removeAll()
@@ -1256,6 +1421,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
         invalidateLayoutCache()
         _ = syncDrawableSizeToBoundsIfNeeded()
         setNeedsDisplay(bounds)
@@ -1263,6 +1429,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     override func setBoundsSize(_ newSize: NSSize) {
         super.setBoundsSize(newSize)
+        addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
         invalidateLayoutCache()
         _ = syncDrawableSizeToBoundsIfNeeded()
         setNeedsDisplay(bounds)
@@ -1672,7 +1839,27 @@ final class IntegratedView: MTKView, NSDraggingSource {
         renderer.releaseOverviewBuffers(for: self)
     }
 
+    private var maxScrollOffset: CGFloat {
+        max(0, totalContentHeight - bounds.height)
+    }
+
+    private func clampedScrollOffset(_ rawOffset: CGFloat) -> CGFloat {
+        min(max(0, rawOffset), maxScrollOffset)
+    }
+
+    private func computeAddWorkspaceButtonFrame() -> NSRect {
+        let btnSize = Layout.addButtonSize
+        let margin: CGFloat = 20
+        return NSRect(
+            x: bounds.width - btnSize - margin,
+            y: bounds.height - btnSize - margin,
+            width: btnSize,
+            height: btnSize
+        )
+    }
+
     private func updateLayoutCacheIfNeeded() {
+        addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
         let terminals = manager.terminals
         let activeTerminalIDs = Set(terminals.map(\.id))
         pruneCPUStatusCache(activeTerminalIDs: activeTerminalIDs)
@@ -1695,6 +1882,10 @@ final class IntegratedView: MTKView, NSDraggingSource {
             cachedBaseFlattenedThumbnails = layouts.flatMap(\.terminals)
             cachedLayoutScrollOffset = nil
         }
+
+        // Always clamp scrollOffset even when geometryKey did not change so rendered positions
+        // and hit-test targets never diverge.
+        scrollOffset = clampedScrollOffset(scrollOffset)
 
         if cachedLayoutScrollOffset == scrollOffset,
            !cachedWorkspaceLayouts.isEmpty || cachedBaseWorkspaceLayouts.isEmpty {
@@ -1912,10 +2103,16 @@ final class IntegratedView: MTKView, NSDraggingSource {
     // MARK: - Mouse Events
 
     override func mouseDown(with event: NSEvent) {
+        hideTooltip()
+        if let window, window.firstResponder !== self {
+            window.makeFirstResponder(self)
+        }
+        reconcileModifiersFromPointerEvent(event.modifierFlags)
         prepareLayoutForInteractionIfNeeded()
         let point = convert(event.locationInWindow, from: nil)
         mouseDownPoint = point
         mouseDownTerminal = nil
+        mouseDownTerminalRegion = nil
         mouseDownWorkspace = nil
 
         if addWorkspaceButtonFrame.contains(point) {
@@ -1989,11 +2186,18 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
         // Check thumbnail or title click: record for drag or click-up navigation
         if let idx = thumbnailOrTitleIndex(at: point), idx < cachedFlattenedThumbnails.count {
-            let controller = cachedFlattenedThumbnails[idx].controller
+            let layout = cachedFlattenedThumbnails[idx]
+            let controller = layout.controller
             mouseDownTerminal = controller
+            if layout.thumbnail.contains(point) {
+                mouseDownTerminalRegion = .thumbnail(thumbnailFrame: layout.thumbnail)
+            } else {
+                mouseDownTerminalRegion = .titleBar
+            }
 
             if handleModifierDrivenSelection(for: controller, modifiers: event.modifierFlags) {
                 mouseDownTerminal = nil  // Don't navigate on mouse up
+                mouseDownTerminalRegion = nil
             }
             // Non-shift click: navigation deferred to mouseUp
             return
@@ -2010,8 +2214,11 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     override func mouseUp(with event: NSEvent) {
         prepareLayoutForInteractionIfNeeded()
+        let region = mouseDownTerminalRegion
         defer {
             mouseDownTerminal = nil
+            mouseDownTerminalRegion = nil
+            mouseDownWorkspace = nil
             mouseDownPoint = nil
         }
         guard let controller = mouseDownTerminal else { return }
@@ -2020,19 +2227,29 @@ final class IntegratedView: MTKView, NSDraggingSource {
             return
         }
 
-        // Navigate only if the click lands on the thumbnail content area (not the title bar)
+        // Navigate only when the click originated on the thumbnail content area (never the title bar),
+        // the terminal is still live in the overview, and the button released on that terminal's card.
+        guard case .thumbnail = region,
+              let currentLayout = cachedFlattenedThumbnails.first(where: { $0.controller === controller }) else {
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
-        if let idx = thumbnailIndex(at: point) {
-            if idx < cachedFlattenedThumbnails.count && cachedFlattenedThumbnails[idx].controller === controller {
-                selectedTerminals.removeAll()
-                onSelectTerminal?(controller)
-            }
+        let currentCardFrame = currentLayout.title.union(currentLayout.thumbnail)
+        if currentCardFrame.insetBy(dx: -6, dy: -6).contains(point) {
+            selectedTerminals.removeAll()
+            selectionCommitTrigger = nil
+            onSelectTerminal?(controller)
         }
     }
 
     override func flagsChanged(with event: NSEvent) {
-        let shiftNow = event.modifierFlags.contains(.shift)
-        let commandNow = event.modifierFlags.contains(.command)
+        handleWindowModifierFlagsChange(event.modifierFlags)
+        super.flagsChanged(with: event)
+    }
+
+    func handleWindowModifierFlagsChange(_ modifiers: NSEvent.ModifierFlags) {
+        let shiftNow = modifiers.contains(.shift)
+        let commandNow = modifiers.contains(.command)
         if shiftNow != isShiftDown {
             isShiftDown = shiftNow
             setNeedsDisplay(bounds)
@@ -2052,7 +2269,37 @@ final class IntegratedView: MTKView, NSDraggingSource {
         if shouldCommitSelection {
             commitSelectedTerminals()
         }
-        super.flagsChanged(with: event)
+    }
+
+    private func reconcileModifiersFromPointerEvent(_ modifiers: NSEvent.ModifierFlags) {
+        let shiftNow = modifiers.contains(.shift)
+        let commandNow = modifiers.contains(.command)
+        var needsRedraw = false
+        if shiftNow != isShiftDown {
+            isShiftDown = shiftNow
+            needsRedraw = true
+        }
+        isCommandDown = commandNow
+        // If the modifier key awaited by selectionCommitTrigger was released while the window or
+        // view did not receive flagsChanged, drop the orphaned pending multi-selection so a fresh
+        // click acts immediately instead of getting stuck.
+        let triggerOrphaned: Bool
+        switch selectionCommitTrigger {
+        case .shiftRelease:
+            triggerOrphaned = !shiftNow
+        case .commandRelease:
+            triggerOrphaned = !commandNow
+        case nil:
+            triggerOrphaned = !shiftNow && !commandNow
+        }
+        if triggerOrphaned && !selectedTerminals.isEmpty {
+            selectedTerminals.removeAll()
+            selectionCommitTrigger = nil
+            needsRedraw = true
+        }
+        if needsRedraw {
+            setNeedsDisplay(bounds)
+        }
     }
 
     private func commitSelectedTerminals() {
@@ -2083,33 +2330,73 @@ final class IntegratedView: MTKView, NSDraggingSource {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // Forward scroll events to the companion NSScrollView for native scrollbar behavior
+        // Drive Overview's own scrollOffset directly instead of handing wheel/trackpad events
+        // to NSScrollView, which otherwise enters AppKit's modal gesture tracking loop on an
+        // empty documentView and swallows clicks during momentum or elastic bounce.
+        hideTooltip()
         beginOverviewScrollInteraction()
-        companionScrollView?.scrollWheel(with: event)
+        updateLayoutCacheIfNeeded()
+        let deltaPoints: CGFloat
+        if event.hasPreciseScrollingDeltas {
+            deltaPoints = -event.scrollingDeltaY
+        } else {
+            deltaPoints = -event.scrollingDeltaY * Self.wheelLineScrollPoints
+        }
+        let previousOffset = scrollOffset
+        let nextOffset = clampedScrollOffset(previousOffset + deltaPoints)
+        scrollOffset = nextOffset
+        updateLayoutCacheIfNeeded()
+        syncCompanionDocumentView()
+        if abs(nextOffset - previousOffset) > 0.01 {
+            companionScrollView?.flashScrollers()
+        }
         setNeedsDisplay(bounds)
     }
 
-    private func syncScrollOffsetFromCompanionScrollView() {
-        guard let scrollView = companionScrollView else { return }
-        scrollOffset = scrollView.contentView.bounds.origin.y
+    var currentScrollOffset: CGFloat {
+        max(0, scrollOffset)
     }
 
-    /// Update document view height to match total content.
+    func restoreScrollOffset(_ targetOffset: CGFloat) {
+        companionScrollView?.layoutSubtreeIfNeeded()
+        updateLayoutCacheIfNeeded()
+        let viewportHeight = companionScrollView?.contentView.bounds.height ?? bounds.height
+        let maxOffset = max(0, totalContentHeight - viewportHeight)
+        scrollOffset = min(max(0, targetOffset), maxOffset)
+        cachedLayoutScrollOffset = nil
+        updateLayoutCacheIfNeeded()
+        syncCompanionDocumentView()
+        setNeedsDisplay(bounds)
+    }
+
+    /// Update companion scroll view's document size and clip position to mirror `scrollOffset`.
     private func syncCompanionDocumentView() {
         guard let scrollView = companionScrollView else { return }
+        isSyncingCompanionScrollView = true
+        defer { isSyncingCompanionScrollView = false }
+
+        let clipView = scrollView.contentView
         if let documentView = scrollView.documentView {
-            let targetHeight = max(totalContentHeight, scrollView.contentView.bounds.height)
-            if abs(documentView.frame.height - targetHeight) > 1 {
+            let targetHeight = max(totalContentHeight, clipView.bounds.height)
+            if abs(documentView.frame.height - targetHeight) > 0.5 {
                 documentView.frame.size.height = targetHeight
             }
-            if abs(documentView.frame.width - scrollView.contentView.bounds.width) > 1 {
-                documentView.frame.size.width = scrollView.contentView.bounds.width
+            if abs(documentView.frame.width - clipView.bounds.width) > 0.5 {
+                documentView.frame.size.width = clipView.bounds.width
             }
         }
+
+        let isDraggingScroller = (scrollView as? ScrollbarOverlayView)?.isUserDraggingScroller ?? false
+        if !isDraggingScroller {
+            if abs(clipView.bounds.origin.y - scrollOffset) > 0.5 {
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: scrollOffset))
+            }
+            lastObservedCompanionClipOriginY = clipView.bounds.origin.y
+        }
+        scrollView.reflectScrolledClipView(clipView)
     }
 
     private func prepareLayoutForInteractionIfNeeded() {
-        syncScrollOffsetFromCompanionScrollView()
         updateLayoutCacheIfNeeded()
         syncCompanionDocumentView()
     }
@@ -2118,10 +2405,11 @@ final class IntegratedView: MTKView, NSDraggingSource {
         prepareLayoutForInteractionIfNeeded()
         guard let origin = mouseDownPoint else { return }
         let point = convert(event.locationInWindow, from: nil)
-        guard hypot(point.x - origin.x, point.y - origin.y) > 6 else { return }
+        let dragDistance = hypot(point.x - origin.x, point.y - origin.y)
 
         // Workspace header drag
         if let workspace = mouseDownWorkspace {
+            guard dragDistance > Self.headerDragThreshold else { return }
             let item = NSPasteboardItem()
             item.setString(workspace, forType: Self.workspacePasteboardType)
             let draggingItem = NSDraggingItem(pasteboardWriter: item)
@@ -2143,6 +2431,15 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
         // Terminal drag
         guard let controller = mouseDownTerminal else { return }
+        let requiredThreshold: CGFloat
+        switch mouseDownTerminalRegion {
+        case .thumbnail(let thumbnailFrame):
+            requiredThreshold = Self.thumbnailDragThreshold(for: thumbnailFrame.size)
+        case .titleBar, nil:
+            requiredThreshold = Self.headerDragThreshold
+        }
+        guard dragDistance > requiredThreshold else { return }
+
         let item = NSPasteboardItem()
         item.setString(controller.id.uuidString, forType: .string)
         item.setString(controller.id.uuidString, forType: Self.terminalPasteboardType)
@@ -2160,9 +2457,16 @@ final class IntegratedView: MTKView, NSDraggingSource {
         draggingItem.setDraggingFrame(NSRect(origin: point, size: image.size), contents: image)
         beginDraggingSession(with: [draggingItem], event: event, source: self)
         mouseDownTerminal = nil
+        mouseDownTerminalRegion = nil
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let shiftNow = event.modifierFlags.contains(.shift)
+        if shiftNow != isShiftDown {
+            isShiftDown = shiftNow
+            setNeedsDisplay(bounds)
+        }
+        isCommandDown = event.modifierFlags.contains(.command)
         prepareLayoutForInteractionIfNeeded()
         if isOverviewScrolling { return }
         let point = convert(event.locationInWindow, from: nil)
@@ -2258,6 +2562,8 @@ final class IntegratedView: MTKView, NSDraggingSource {
             tipWindow.backgroundColor = NSColor(calibratedWhite: 0.15, alpha: 0.95)
             tipWindow.level = .floating
             tipWindow.hasShadow = true
+            tipWindow.ignoresMouseEvents = true
+            tipWindow.collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
             tipWindow.contentView = container
             tooltipWindow = tipWindow
             tooltipLabel = label
@@ -2456,14 +2762,18 @@ final class IntegratedView: MTKView, NSDraggingSource {
     private var dragAutoScrollDelta: CGFloat = 0
 
     private func performDragAutoScroll() {
-        guard let scrollView = companionScrollView else { return }
-        let maxScroll = max(0, totalContentHeight - bounds.height)
+        updateLayoutCacheIfNeeded()
+        let maxScroll = maxScrollOffset
         guard maxScroll > 0 else { return }
 
-        var clipBounds = scrollView.contentView.bounds
-        clipBounds.origin.y = min(max(clipBounds.origin.y + dragAutoScrollDelta, 0), maxScroll)
-        scrollView.contentView.setBoundsOrigin(clipBounds.origin)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        let nextOffset = clampedScrollOffset(scrollOffset + dragAutoScrollDelta)
+        guard abs(nextOffset - scrollOffset) > 0.01 else { return }
+        beginOverviewScrollInteraction()
+        scrollOffset = nextOffset
+        updateLayoutCacheIfNeeded()
+        syncCompanionDocumentView()
+        companionScrollView?.flashScrollers()
+        setNeedsDisplay(bounds)
     }
 
     private func stopDragAutoScroll() {
@@ -2650,7 +2960,6 @@ extension IntegratedView: MTKViewDelegate {
     ) {
         let sf = Float(renderer.glyphAtlas.scaleFactor)
         let time = Float(CACurrentMediaTime())
-        syncScrollOffsetFromCompanionScrollView()
         updateLayoutCacheIfNeeded()
         syncCompanionDocumentView()
         invalidateTextVertexCacheIfNeeded()
@@ -2717,7 +3026,9 @@ extension IntegratedView: MTKViewDelegate {
             return
         }
 
-        // Render workspace backgrounds (even when empty)
+        // 1. Collect workspace backgrounds and thumbnail pre-content backgrounds
+        //    (title bar + terminal content background) so they render BEHIND the
+        //    composited thumbnail textures.
         for workspace in cachedVisibleWorkspaceLayouts {
             drawWorkspaceBackground(
                 workspace: workspace,
@@ -2730,25 +3041,8 @@ extension IntegratedView: MTKViewDelegate {
             )
         }
 
-        // Render terminal thumbnails
         for frame in cachedVisibleThumbnails {
             let controller = frame.controller
-            let fontSettings = controller.persistedFontSettings
-            if currentOverviewFontName != fontSettings.name ||
-                abs(Double(currentOverviewFontSize) - fontSettings.size) > 0.001 {
-                flushOverviewContentBatch(
-                    encoder: encoder,
-                    viewportSize: viewportSize,
-                    preContentOverlayVertices: &stagingPreContentOverlayVertices,
-                    atlasGlyphVertices: &stagingAtlasGlyphVertices
-                )
-                renderer.updateFont(name: fontSettings.name, size: CGFloat(fontSettings.size))
-                currentOverviewFontName = renderer.glyphAtlas.fontName
-                currentOverviewFontSize = renderer.glyphAtlas.fontSize
-                invalidateTextVertexCacheIfNeeded()
-            }
-
-            // Draw thumbnail border/background
             let isHovered = hoveredIndex.flatMap { index in
                 guard index < cachedFlattenedThumbnails.count else { return false }
                 return cachedFlattenedThumbnails[index].controller.id == controller.id
@@ -2764,9 +3058,24 @@ extension IntegratedView: MTKViewDelegate {
                 time: time,
                 scaleFactor: sf,
                 viewportSize: viewportSize,
-                vertices: &stagingPreContentOverlayVertices
+                preContentVertices: &stagingPreContentOverlayVertices,
+                postContentVertices: &stagingPostContentOverlayVertices
             )
+        }
 
+        // Draw all workspace and thumbnail backgrounds before compositing thumbnails.
+        drawVertices(
+            stagingPreContentOverlayVertices,
+            encoder: encoder,
+            pipeline: renderer.overlayPipeline,
+            viewportSize: viewportSize,
+            bufferSlot: .overviewPreOverlay
+        )
+        stagingPreContentOverlayVertices.removeAll(keepingCapacity: true)
+
+        // 2. Composite pre-rendered terminal thumbnail surfaces on top of their backgrounds.
+        for frame in cachedVisibleThumbnails {
+            let controller = frame.controller
             if let cachedThumbnailSurface = thumbnailSurfacesForFrame[controller.id]
                 ?? thumbnailSurface(
                     for: controller,
@@ -2781,6 +3090,25 @@ extension IntegratedView: MTKViewDelegate {
                     encoder: encoder,
                     viewportSize: viewportSize
                 )
+            }
+        }
+
+        // 3. Collect terminal titles and close buttons (flushing text glyphs before
+        //    switching the shared glyph atlas font).
+        for frame in cachedVisibleThumbnails {
+            let controller = frame.controller
+            let fontSettings = controller.persistedFontSettings
+            if currentOverviewFontName != fontSettings.name ||
+                abs(Double(currentOverviewFontSize) - fontSettings.size) > 0.001 {
+                flushOverviewGlyphBatch(
+                    encoder: encoder,
+                    viewportSize: viewportSize,
+                    atlasGlyphVertices: &stagingAtlasGlyphVertices
+                )
+                renderer.updateFont(name: fontSettings.name, size: CGFloat(fontSettings.size))
+                currentOverviewFontName = renderer.glyphAtlas.fontName
+                currentOverviewFontSize = renderer.glyphAtlas.fontSize
+                invalidateTextVertexCacheIfNeeded()
             }
 
             // Draw title text
@@ -2806,13 +3134,6 @@ extension IntegratedView: MTKViewDelegate {
                 iconVertices: &stagingIconVertices
             )
         }
-
-        flushOverviewContentBatch(
-            encoder: encoder,
-            viewportSize: viewportSize,
-            preContentOverlayVertices: &stagingPreContentOverlayVertices,
-            atlasGlyphVertices: &stagingAtlasGlyphVertices
-        )
 
         // Draw "Select All" / "Deselect" buttons (on top of thumbnails, only when Shift is held)
         if isShiftDown {
@@ -2890,27 +3211,25 @@ extension IntegratedView: MTKViewDelegate {
         thumbnailRefreshAllowanceForCurrentFrame.removeAll(keepingCapacity: true)
     }
 
-    private func flushOverviewContentBatch(
+    private func flushOverviewGlyphBatch(
         encoder: MTLRenderCommandEncoder,
         viewportSize: SIMD2<Float>,
-        preContentOverlayVertices: inout [Float],
         atlasGlyphVertices: inout [Float]
     ) {
-        drawVertices(
-            preContentOverlayVertices,
-            encoder: encoder,
-            pipeline: renderer.overlayPipeline,
-            viewportSize: viewportSize,
-            bufferSlot: .overviewPreOverlay
-        )
-        drawGlyphVertices(
-            atlasGlyphVertices,
-            encoder: encoder,
-            texture: renderer.glyphAtlas.texture,
-            viewportSize: viewportSize,
-            bufferSlot: .overviewTextGlyph
-        )
-        preContentOverlayVertices.removeAll(keepingCapacity: true)
+        guard !atlasGlyphVertices.isEmpty,
+              let pipeline = renderer.glyphPipeline,
+              let texture = renderer.glyphAtlas.texture,
+              let buf = renderer.makeTemporaryBuffer(vertices: atlasGlyphVertices) else {
+            atlasGlyphVertices.removeAll(keepingCapacity: true)
+            return
+        }
+        var uniforms = MetalRenderer.MetalUniforms(viewportSize: viewportSize, cursorOpacity: 0, time: 0)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBuffer(buf, offset: 0, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MetalRenderer.MetalUniforms>.size, index: 1)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.setFragmentSamplerState(renderer.samplerState, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: atlasGlyphVertices.count / 12)
         atlasGlyphVertices.removeAll(keepingCapacity: true)
     }
 
@@ -2980,17 +3299,42 @@ extension IntegratedView: MTKViewDelegate {
             NotificationCenter.default.removeObserver(companionScrollObserver)
             self.companionScrollObserver = nil
         }
+        if let oldOverlay = oldValue as? ScrollbarOverlayView {
+            oldOverlay.onScrollWheel = nil
+        }
         oldValue?.contentView.postsBoundsChangedNotifications = false
+        lastObservedCompanionClipOriginY = nil
         guard let newValue else { return }
+        if let newOverlay = newValue as? ScrollbarOverlayView {
+            newOverlay.onScrollWheel = { [weak self] event in
+                self?.scrollWheel(with: event)
+            }
+        }
         newValue.contentView.postsBoundsChangedNotifications = true
+        lastObservedCompanionClipOriginY = newValue.contentView.bounds.origin.y
         companionScrollObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: newValue.contentView,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
+            guard let self, !self.isSyncingCompanionScrollView else { return }
+            guard let scrollView = self.companionScrollView else { return }
+            if (scrollView as? ScrollbarOverlayView)?.isResizingOverlay == true {
+                return
+            }
+            let newOriginY = scrollView.contentView.bounds.origin.y
+            if let lastObserved = self.lastObservedCompanionClipOriginY,
+               abs(newOriginY - lastObserved) < 0.01 {
+                return
+            }
+            self.lastObservedCompanionClipOriginY = newOriginY
             self.beginOverviewScrollInteraction()
-            self.syncScrollOffsetFromCompanionScrollView()
+            self.updateLayoutCacheIfNeeded()
+            self.scrollOffset = self.clampedScrollOffset(newOriginY)
+            self.updateLayoutCacheIfNeeded()
+            if !((scrollView as? ScrollbarOverlayView)?.isUserDraggingScroller ?? false) {
+                self.syncCompanionDocumentView()
+            }
             self.setNeedsDisplay(self.bounds)
         }
     }
@@ -3006,7 +3350,8 @@ extension IntegratedView: MTKViewDelegate {
         time: Float,
         scaleFactor: Float,
         viewportSize: SIMD2<Float>,
-        vertices: inout [Float]
+        preContentVertices: inout [Float],
+        postContentVertices: inout [Float]
     ) {
         if !isActiveOutput,
            let cached = cachedThumbnailDecorationVertices(
@@ -3016,7 +3361,8 @@ extension IntegratedView: MTKViewDelegate {
                 isSelected: isSelected,
                 scaleFactor: scaleFactor
         ) {
-            vertices.append(contentsOf: cached.overlay)
+            preContentVertices.append(contentsOf: cached.overlay)
+            postContentVertices.append(contentsOf: cached.postOverlay)
             return
         }
 
@@ -3028,7 +3374,8 @@ extension IntegratedView: MTKViewDelegate {
             isActiveOutput: isActiveOutput,
             time: time,
             scaleFactor: scaleFactor,
-            vertices: &vertices
+            preContentVertices: &preContentVertices,
+            postContentVertices: &postContentVertices
         )
     }
 
@@ -3040,7 +3387,8 @@ extension IntegratedView: MTKViewDelegate {
         isActiveOutput: Bool,
         time: Float,
         scaleFactor: Float,
-        vertices: inout [Float]
+        preContentVertices: inout [Float],
+        postContentVertices: inout [Float]
     ) {
         let fullFrame = titleFrame.union(frame)
         let x = Float(fullFrame.origin.x) * scaleFactor
@@ -3048,26 +3396,26 @@ extension IntegratedView: MTKViewDelegate {
         let w = Float(fullFrame.width) * scaleFactor
         let h = Float(fullFrame.height) * scaleFactor
 
-        // Title bar background (dark gray)
+        // Title bar background (dark gray) — rendered behind thumbnail content
         let titleX = Float(titleFrame.origin.x) * scaleFactor
         let titleY = Float(titleFrame.origin.y) * scaleFactor
         let titleW = Float(titleFrame.width) * scaleFactor
         let titleH = Float(titleFrame.height) * scaleFactor
         let appearance = renderer.terminalAppearance
         renderer.addQuadPublic(
-            to: &vertices, x: titleX, y: titleY, w: titleW, h: titleH,
+            to: &preContentVertices, x: titleX, y: titleY, w: titleW, h: titleH,
             tx: 0, ty: 0, tw: 0, th: 0,
             fg: Self.uiThumbnailTitleBarColor(alpha: 1.0),
             bg: (0, 0, 0, 0)
         )
 
-        // Terminal content background (solid black)
+        // Terminal content background — rendered behind thumbnail content
         let contentX = Float(frame.origin.x) * scaleFactor
         let contentY = Float(frame.origin.y) * scaleFactor
         let contentW = Float(frame.width) * scaleFactor
         let contentH = Float(frame.height) * scaleFactor
         renderer.addQuadPublic(
-            to: &vertices, x: contentX, y: contentY, w: contentW, h: contentH,
+            to: &preContentVertices, x: contentX, y: contentY, w: contentW, h: contentH,
             tx: 0, ty: 0, tw: 0, th: 0,
             fg: (
                 appearance.defaultBackground.r,
@@ -3078,7 +3426,7 @@ extension IntegratedView: MTKViewDelegate {
             bg: (0, 0, 0, 0)
         )
 
-        // Border
+        // Border — rendered on top of thumbnail content
         let borderAlpha: Float
         let borderColor: (Float, Float, Float)
         let borderWidth: Float
@@ -3107,32 +3455,32 @@ extension IntegratedView: MTKViewDelegate {
         }
         let bw: Float = borderWidth * scaleFactor
 
-        // Selection overlay tint (subtle blue highlight on content area)
+        // Selection overlay tint (subtle blue highlight over content area)
         if isSelected {
             renderer.addQuadPublic(
-                to: &vertices, x: contentX, y: contentY, w: contentW, h: contentH,
+                to: &postContentVertices, x: contentX, y: contentY, w: contentW, h: contentH,
                 tx: 0, ty: 0, tw: 0, th: 0,
                 fg: Self.uiSelectionTintColor(alpha: 0.15),
                 bg: (0, 0, 0, 0)
             )
         }
         // Top
-        renderer.addQuadPublic(to: &vertices, x: x, y: y, w: w, h: bw,
+        renderer.addQuadPublic(to: &postContentVertices, x: x, y: y, w: w, h: bw,
                                tx: 0, ty: 0, tw: 0, th: 0,
                                fg: (borderColor.0, borderColor.1, borderColor.2, borderAlpha),
                                bg: (0, 0, 0, 0))
         // Bottom
-        renderer.addQuadPublic(to: &vertices, x: x, y: y + h - bw, w: w, h: bw,
+        renderer.addQuadPublic(to: &postContentVertices, x: x, y: y + h - bw, w: w, h: bw,
                                tx: 0, ty: 0, tw: 0, th: 0,
                                fg: (borderColor.0, borderColor.1, borderColor.2, borderAlpha),
                                bg: (0, 0, 0, 0))
         // Left
-        renderer.addQuadPublic(to: &vertices, x: x, y: y, w: bw, h: h,
+        renderer.addQuadPublic(to: &postContentVertices, x: x, y: y, w: bw, h: h,
                                tx: 0, ty: 0, tw: 0, th: 0,
                                fg: (borderColor.0, borderColor.1, borderColor.2, borderAlpha),
                                bg: (0, 0, 0, 0))
         // Right
-        renderer.addQuadPublic(to: &vertices, x: x + w - bw, y: y, w: bw, h: h,
+        renderer.addQuadPublic(to: &postContentVertices, x: x + w - bw, y: y, w: bw, h: h,
                                tx: 0, ty: 0, tw: 0, th: 0,
                                fg: (borderColor.0, borderColor.1, borderColor.2, borderAlpha),
                                bg: (0, 0, 0, 0))
@@ -3706,20 +4054,18 @@ extension IntegratedView: MTKViewDelegate {
         viewportSize: SIMD2<Float>,
         vertices: inout [Float]
     ) {
-        let btnSize = Layout.addButtonSize
-        let margin: CGFloat = 20
-        // Always fixed at bottom-right of the visible area
-        let bx = bounds.width - btnSize - margin
-        let by = bounds.height - btnSize - margin
+        let frame = computeAddWorkspaceButtonFrame()
+        addWorkspaceButtonFrame = frame
+        let btnSize = frame.width
+        let bx = frame.origin.x
+        let by = frame.origin.y
 
         let x = Float(bx) * scaleFactor
         let y = Float(by) * scaleFactor
         let size = Float(btnSize) * scaleFactor
 
-        let frame = NSRect(x: bx, y: by, width: btnSize, height: btnSize)
         if let cached = cachedFloatingAddButtonVertices(frame: frame, scaleFactor: scaleFactor) {
             vertices.append(contentsOf: cached.overlay)
-            addWorkspaceButtonFrame = frame
             return
         }
 
@@ -3762,16 +4108,25 @@ extension IntegratedView: MTKViewDelegate {
         isSelected: Bool,
         scaleFactor: Float
     ) -> CachedDecorationVertices? {
+        let background = renderer.terminalAppearance.defaultBackground
         let key = DecorationVertexCacheKey(
             kind: .thumbnailBackground,
-            bits: frameBits(frame) + frameBits(titleFrame) + [UInt64(scaleFactor.bitPattern)],
+            bits: frameBits(frame) + frameBits(titleFrame) + [
+                UInt64(scaleFactor.bitPattern),
+                UInt64(background.r.bitPattern),
+                UInt64(background.g.bitPattern),
+                UInt64(background.b.bitPattern),
+                UInt64(background.a.bitPattern)
+            ],
             flags: (isHovered ? 1 : 0) | (isSelected ? 2 : 0)
         )
         if let cached = decorationVertexCache[key] {
             return cached
         }
-        var overlay: [Float] = []
-        overlay.reserveCapacity(8 * 72)
+        var preOverlay: [Float] = []
+        var postOverlay: [Float] = []
+        preOverlay.reserveCapacity(2 * 72)
+        postOverlay.reserveCapacity(6 * 72)
         appendThumbnailBackgroundVertices(
             frame: frame,
             titleFrame: titleFrame,
@@ -3780,9 +4135,10 @@ extension IntegratedView: MTKViewDelegate {
             isActiveOutput: false,
             time: 0,
             scaleFactor: scaleFactor,
-            vertices: &overlay
+            preContentVertices: &preOverlay,
+            postContentVertices: &postOverlay
         )
-        let cached = CachedDecorationVertices(overlay: overlay, circle: [], icon: [])
+        let cached = CachedDecorationVertices(overlay: preOverlay, postOverlay: postOverlay, circle: [], icon: [])
         decorationVertexCache[key] = cached
         return cached
     }

@@ -539,6 +539,7 @@ final class TerminalView: MTKView, NSTextInputClient {
     }
 
     override var isOpaque: Bool { viewIsOpaque }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -2490,6 +2491,7 @@ final class TerminalView: MTKView, NSTextInputClient {
     func fontSizeDidChange() {
         updateTerminalSize(notificationMode: .immediateAndDeferred)
         updateMarkedTextOverlay()
+        requestDisplayUpdate()
     }
 
     /// Update only the IME overlay without triggering a terminal resize.

@@ -21,6 +21,7 @@ final class PtermWindow: NSWindow {
     var onBackToIntegratedShortcut: (() -> Void)?
     var onInterruptShortcut: (() -> Bool)?
     var onCommandModifierChange: ((Bool) -> Void)?
+    var onModifierFlagsChange: ((NSEvent.ModifierFlags) -> Void)?
     private static let supportedModifierMask: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -33,7 +34,9 @@ final class PtermWindow: NSWindow {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .flagsChanged {
-            onCommandModifierChange?(event.modifierFlags.intersection(Self.supportedModifierMask).contains(.command))
+            let modifiers = event.modifierFlags.intersection(Self.supportedModifierMask)
+            onCommandModifierChange?(modifiers.contains(.command))
+            onModifierFlagsChange?(modifiers)
         }
         if event.type == .keyDown, isInterruptShortcut(event), onInterruptShortcut?() == true {
             return
@@ -249,6 +252,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var integratedView: IntegratedView?
     /// Scrollbar overlay for integrated view (native macOS scrollbar)
     private var scrollbarOverlay: ScrollbarOverlayView?
+    /// Last vertical scroll offset in Overview, preserved across view switches.
+    private var savedIntegratedScrollOffset: CGFloat = 0
 
     /// Focused terminal scroll view (wraps TerminalView with native scrollbar)
     private var terminalScrollView: TerminalScrollView?
@@ -1177,6 +1182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusedController = nil
         hideSearchBar()
 
+        captureIntegratedScrollOffsetIfPresent()
         integratedView?.releaseInactiveRenderingResourcesNow()
         integratedView?.removeFromSuperview()
         integratedView = nil
@@ -1296,6 +1302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         presentationHostView().addSubview(splitView)
 
+        captureIntegratedScrollOffsetIfPresent()
         integratedView?.releaseInactiveRenderingResourcesNow()
         integratedView?.removeFromSuperview()
         integratedView = nil
@@ -1340,11 +1347,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         requestSessionPersist()
     }
 
+    private func captureIntegratedScrollOffsetIfPresent() {
+        guard let integratedView else { return }
+        savedIntegratedScrollOffset = integratedView.currentScrollOffset
+    }
+
     private func switchToIntegrated() {
         Self.refreshCurrentDirectories(for: manager.terminals)
 
         terminalView?.detachControllerForPresentationTransition()
         splitContainerView?.detachControllersForPresentationTransition()
+
+        // Preserve current scroll offset if we are rebuilding the overlay while already in Overview.
+        captureIntegratedScrollOffsetIfPresent()
 
         // Show integrated view
         let iv: IntegratedView
@@ -1381,6 +1396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMode = .integrated
         applyAppearanceSettingsToVisibleViews()
         iv.syncScaleFactorIfNeeded()
+        iv.restoreScrollOffset(savedIntegratedScrollOffset)
         updateTitlebarBackButtonVisibility()
         refreshMetricsMonitoringState()
         refreshStatusBarMetrics()
@@ -1911,16 +1927,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Apply the new font to the renderer and propagate to all terminals.
             // Without synchronizeControllerFontSettings(), per-terminal persisted
             // font settings would override the global config on the next view switch.
-            let currentRows = manager.fullRows
-            let currentCols = manager.fullCols
             renderer.updateFont(name: fontName, size: fontSize)
             synchronizeControllerFontSettings()
-            resizeWindowForFontChange(rows: currentRows, cols: currentCols)
-
-            terminalView?.fontSizeDidChange()
-            terminalView?.updateMarkedTextOverlayPublic()
-            splitContainerView?.fontSizeDidChange()
-            splitContainerView?.updateMarkedTextForFontChange()
+            relayoutTerminalsForFontChange()
         }
 
         synchronizeWindowLayout(shouldPersistSession: false)
@@ -1944,36 +1953,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Font Size
 
     private func applyFontSize(_ newSize: CGFloat) {
-        // Capture current grid dimensions BEFORE changing font metrics.
-        let currentRows = manager.fullRows
-        let currentCols = manager.fullCols
-
+        let previousSize = renderer.glyphAtlas.fontSize
         renderer.updateFontSize(newSize)
+        guard abs(renderer.glyphAtlas.fontSize - previousSize) > 0.001 else { return }
+
         synchronizeControllerFontSettings()
-
-        // Resize the window to preserve current rows/cols with the new cell
-        // metrics. This avoids changing the grid dimensions, so no SIGWINCH
-        // is sent and the shell does not redraw (preventing prompt duplication).
-        resizeWindowForFontChange(rows: currentRows, cols: currentCols)
-
-        terminalView?.updateMarkedTextOverlayPublic()
-        splitContainerView?.updateMarkedTextForFontChange()
-        integratedView?.setNeedsDisplay(integratedView?.bounds ?? .zero)
-        updateWindowTitle()
+        relayoutTerminalsForFontChange()
     }
 
-    /// Resize the window so that the given rows/cols fit with the current cell
-    /// metrics. The window may extend beyond the visible screen area — this
-    /// matches macOS Terminal.app behaviour and ensures rows/cols are preserved
-    /// so that no SIGWINCH is sent to the shell.
-    private func resizeWindowForFontChange(rows: Int, cols: Int) {
-        guard rows > 0, cols > 0 else { return }
+    /// Recalculates terminal grid dimensions to fit the current window bounds
+    /// after a font change, keeping the window frame fixed.
+    private func relayoutTerminalsForFontChange() {
         let pad = renderer.gridPadding * 2
-        let searchInset = searchBarView == nil ? 0 : Layout.searchBarHeight
-        let contentWidth = pad + CGFloat(cols) * renderer.glyphAtlas.cellWidth
-        let contentHeight = pad + CGFloat(rows) * renderer.glyphAtlas.cellHeight
-            + Layout.statusBarHeight + searchInset
-        setWindowFrameKeepingTopLeft(hostedContentSize: NSSize(width: contentWidth, height: contentHeight))
+        let contentBounds = availableContentFrame()
+        let cols = max(1, Int((contentBounds.width - pad) / renderer.glyphAtlas.cellWidth))
+        let rows = max(1, Int((contentBounds.height - pad) / renderer.glyphAtlas.cellHeight))
+
+        switch viewMode {
+        case .focused(let controller):
+            manager.updateFullSize(rows: rows, cols: cols, excluding: [controller.id])
+            terminalView?.fontSizeDidChange()
+            terminalScrollView?.syncScroller()
+        case .split(let controllers):
+            manager.updateFullSize(rows: rows, cols: cols, excluding: Set(controllers.map(\.id)))
+            splitContainerView?.fontSizeDidChange()
+        case .integrated:
+            manager.updateFullSize(rows: rows, cols: cols)
+            integratedView?.setNeedsDisplay(integratedView?.bounds ?? .zero)
+        }
+        updateWindowTitle()
     }
 
     /// Resizes the window so that the area below the titlebar (hosted content)
@@ -3699,6 +3707,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 commandHeld: isHeld
             )
         }
+        appWindow.onModifierFlagsChange = { [weak self] modifiers in
+            guard let self else { return }
+            if case .integrated = self.viewMode {
+                self.integratedView?.handleWindowModifierFlagsChange(modifiers)
+            }
+        }
     }
 
     private func installStatusBar() {
@@ -3938,10 +3952,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func reorderTerminal(_ controller: TerminalController, toWorkspace workspace: String, atIndex index: Int) {
         let normalized = normalizedWorkspaceName(workspace)
+        let previousWorkspace = normalizedWorkspaceName(controller.sessionSnapshot.workspaceName)
+        let adjustedIndex: Int
+        if previousWorkspace == normalized {
+            let previousWorkspaceTerminals = manager.terminals.filter {
+                normalizedWorkspaceName($0.sessionSnapshot.workspaceName) == normalized
+            }
+            if let fromIndex = previousWorkspaceTerminals.firstIndex(where: { $0 === controller }),
+               index > fromIndex {
+                adjustedIndex = index - 1
+            } else {
+                adjustedIndex = index
+            }
+        } else {
+            adjustedIndex = index
+        }
         controller.setWorkspaceName(normalized)
         handleVisibleTerminalTitleChange(for: controller)
         ensureWorkspaceExists(named: normalized)
-        manager.reorderTerminal(controller, toWorkspace: normalized, atIndex: index)
+        manager.reorderTerminal(controller, toWorkspace: normalized, atIndex: adjustedIndex)
         requestSessionPersist()
     }
 
@@ -4272,6 +4301,9 @@ extension AppDelegate: NSWindowDelegate {
     @objc func applicationDidBecomeActive(_ notification: Notification) {
         refreshMetricsMonitoringState()
         setCommandIdentityHeadersVisible(currentCommandModifierHeld())
+        if case .integrated = viewMode {
+            integratedView?.handleWindowModifierFlagsChange(NSEvent.modifierFlags)
+        }
         restoreVisibleRenderingResourcesIfNeeded()
     }
 

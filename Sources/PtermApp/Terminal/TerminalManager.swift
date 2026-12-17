@@ -86,11 +86,11 @@ final class TerminalManager {
     /// Per spec, all terminals maintain the same grid dimensions as when
     /// occupying the full window. This ensures no PTY resize or reflow
     /// occurs when switching between integrated and focused views.
-    func updateFullSize(rows: Int, cols: Int) {
+    func updateFullSize(rows: Int, cols: Int, excluding excludedTerminalIDs: Set<UUID> = []) {
         guard rows != fullRows || cols != fullCols else { return }
         self.fullRows = rows
         self.fullCols = cols
-        for terminal in terminals {
+        for terminal in terminals where !excludedTerminalIDs.contains(terminal.id) {
             terminal.resize(rows: rows, cols: cols)
         }
     }

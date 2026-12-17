@@ -116,9 +116,24 @@ final class PerformanceRegressionTests: XCTestCase {
     private static func baselineURL() -> URL {
         let host = sanitizedHostName()
         let arch = currentArchitecture()
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".pterm/performance-baselines", isDirectory: true)
-            .appendingPathComponent("\(host)-\(arch).json")
+        let config = currentBuildConfiguration()
+        let fileName = "\(host)-\(arch)-\(config).json"
+        if let overrideDir = ProcessInfo.processInfo.environment["PTERM_PERF_BASELINE_DIR"],
+           !overrideDir.isEmpty {
+            return URL(fileURLWithPath: overrideDir, isDirectory: true)
+                .appendingPathComponent(fileName)
+        }
+        return projectRootURL()
+            .appendingPathComponent(".build/performance-baselines", isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
+
+    private static func currentBuildConfiguration() -> String {
+        #if DEBUG
+        return "debug"
+        #else
+        return "release"
+        #endif
     }
 
     private static func sanitizedHostName() -> String {

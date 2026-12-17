@@ -9722,24 +9722,30 @@ final class AppKitComponentTests: XCTestCase {
         defer { manager.stopAll(waitForExit: true) }
         let left = try manager.addTerminal(
             initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
             workspaceName: "WS",
             fontName: renderer.glyphAtlas.fontName,
             fontSize: Double(renderer.glyphAtlas.fontSize)
         )
         let right = try manager.addTerminal(
             initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
             workspaceName: "WS",
             fontName: renderer.glyphAtlas.fontName,
             fontSize: Double(renderer.glyphAtlas.fontSize)
         )
 
         func seedVisibleText(_ text: String, row: Int, controller: TerminalController) {
-            for (column, scalar) in text.unicodeScalars.enumerated() {
-                controller.model.grid.setCell(
-                    Cell(codepoint: scalar.value, attributes: .default, width: 1, isWideContinuation: false),
-                    at: row,
-                    col: column
-                )
+            controller.withModel { model in
+                for (column, scalar) in text.unicodeScalars.enumerated() {
+                    model.grid.setCell(
+                        Cell(codepoint: scalar.value, attributes: .default, width: 1, isWideContinuation: false),
+                        at: row,
+                        col: column
+                    )
+                }
             }
         }
 
@@ -9748,27 +9754,31 @@ final class AppKitComponentTests: XCTestCase {
         seedVisibleText("RIGHT TERMINAL CONTENT", row: 1, controller: right)
         seedVisibleText("TOP TOP TOP TOP TOP", row: 2, controller: right)
         seedVisibleText("CPU 99.9 MEM 10.0", row: 3, controller: right)
-        left.model.grid.setCell(
-            Cell(
-                codepoint: Unicode.Scalar("X").value,
-                attributes: CellAttributes(
-                    foreground: .rgb(255, 255, 255),
-                    background: .rgb(255, 0, 0),
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strikethrough: false,
-                    inverse: false,
-                    hidden: false,
-                    dim: false,
-                    blink: false
+        // Seed the explicit-background cell below row 0 so the live shell's initial
+        // prompt on row 0 cannot overwrite it before the thumbnail vertices are inspected.
+        left.withModel { model in
+            model.grid.setCell(
+                Cell(
+                    codepoint: Unicode.Scalar("X").value,
+                    attributes: CellAttributes(
+                        foreground: .rgb(255, 255, 255),
+                        background: .rgb(255, 0, 0),
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false,
+                        inverse: false,
+                        hidden: false,
+                        dim: false,
+                        blink: false
+                    ),
+                    width: 1,
+                    isWideContinuation: false
                 ),
-                width: 1,
-                isWideContinuation: false
-            ),
-            at: 0,
-            col: 0
-        )
+                at: 4,
+                col: 0
+            )
+        }
 
         let view = IntegratedView(frame: NSRect(x: 0, y: 0, width: 960, height: 480), renderer: renderer, manager: manager)
         let window = TestScaleWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 480))
@@ -9855,12 +9865,16 @@ final class AppKitComponentTests: XCTestCase {
         defer { manager.stopAll(waitForExit: true) }
         let left = try manager.addTerminal(
             initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
             workspaceName: "WS",
             fontName: renderer.glyphAtlas.fontName,
             fontSize: Double(renderer.glyphAtlas.fontSize)
         )
         let right = try manager.addTerminal(
             initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
             workspaceName: "WS",
             fontName: renderer.glyphAtlas.fontName,
             fontSize: Double(renderer.glyphAtlas.fontSize)
@@ -10071,6 +10085,195 @@ final class AppKitComponentTests: XCTestCase {
         let rightFrame = try XCTUnwrap(workspace.terminals.first(where: { $0.controllerID == right.id })?.thumbnail)
         let rightBody = rightFrame.insetBy(dx: 12, dy: 12)
         XCTAssertGreaterThan(view.debugRenderedOverviewOpaquePixelCount(in: rightBody) ?? 0, 32)
+    }
+
+    func testIntegratedViewThumbnailContentRemainsVisibleAtFullBackgroundOpacity() throws {
+        let renderer = try makeRendererWithPipelinesOrSkip()
+        renderer.updateTerminalAppearance(
+            TerminalAppearanceConfiguration(
+                foreground: RGBColor(red: 230, green: 230, blue: 230),
+                background: RGBColor(red: 0, green: 0, blue: 0),
+                backgroundOpacity: 1.0
+            )
+        )
+
+        let manager = TerminalManager(rows: 24, cols: 80, config: .default)
+        defer { manager.stopAll(waitForExit: true) }
+
+        let left = try manager.addTerminal(
+            initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
+            workspaceName: "WS",
+            fontName: renderer.glyphAtlas.fontName,
+            fontSize: Double(renderer.glyphAtlas.fontSize)
+        )
+        let right = try manager.addTerminal(
+            initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
+            workspaceName: "WS",
+            fontName: renderer.glyphAtlas.fontName,
+            fontSize: Double(renderer.glyphAtlas.fontSize)
+        )
+
+        func seedVisibleText(_ text: String, row: Int, controller: TerminalController) {
+            controller.withModel { model in
+                for (index, scalar) in text.unicodeScalars.enumerated() where index < model.cols {
+                    model.grid.setCell(
+                        Cell(codepoint: scalar.value, attributes: .default, width: 1, isWideContinuation: false),
+                        at: row,
+                        col: index
+                    )
+                }
+            }
+        }
+
+        seedVisibleText("VISIBLE AT 100 PERCENT OPACITY", row: 1, controller: left)
+        seedVisibleText("SECOND TERMINAL PREVIEW LINE", row: 1, controller: right)
+        seedVisibleText("BRIGHT FOREGROUND GLYPHS", row: 2, controller: right)
+
+        let view = IntegratedView(frame: NSRect(x: 0, y: 0, width: 960, height: 480), renderer: renderer, manager: manager)
+        let window = TestScaleWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 480))
+        window.contentView = NSView(frame: view.frame)
+        window.contentView?.addSubview(view)
+        let overlay = ScrollbarOverlayView(frame: view.frame)
+        overlay.documentView = ScrollDocumentView(frame: view.bounds)
+        overlay.contentView.postsBoundsChangedNotifications = true
+        view.companionScrollView = overlay
+
+        view.noteTerminalContentActivity(left.id)
+        view.noteTerminalContentActivity(right.id)
+        renderFrame(for: view)
+
+        let workspace = try XCTUnwrap(reflectedWorkspaceLayouts(from: view).first)
+        let leftFrame = try XCTUnwrap(workspace.terminals.first(where: { $0.controllerID == left.id })?.thumbnail)
+        let rightFrame = try XCTUnwrap(workspace.terminals.first(where: { $0.controllerID == right.id })?.thumbnail)
+        let leftBody = leftFrame.insetBy(dx: 8, dy: 8)
+        let rightBody = rightFrame.insetBy(dx: 8, dy: 8)
+
+        let leftStats = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: leftBody))
+        let rightStats = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: rightBody))
+
+        // At 100% background opacity, empty background pixels inside the thumbnail
+        // must be opaque black while rendered text pixels remain bright on top.
+        XCTAssertEqual(leftStats.bottomRightRGBA.a, 255)
+        XCTAssertEqual(leftStats.bottomRightRGBA.r, 0)
+        XCTAssertEqual(leftStats.bottomRightRGBA.g, 0)
+        XCTAssertEqual(leftStats.bottomRightRGBA.b, 0)
+        XCTAssertGreaterThan(leftStats.brightPixelCount, 32)
+        XCTAssertGreaterThan(leftStats.maxRed, 128)
+        XCTAssertGreaterThan(leftStats.maxGreen, 128)
+        XCTAssertGreaterThan(leftStats.maxBlue, 128)
+
+        XCTAssertEqual(rightStats.bottomRightRGBA.a, 255)
+        XCTAssertGreaterThan(rightStats.brightPixelCount, 32)
+        XCTAssertGreaterThan(rightStats.maxRed, 128)
+
+        // Verify that a selected thumbnail's blue tint renders on top of the opaque
+        // thumbnail background while keeping text readable.
+        let shiftClickPoint = NSPoint(x: leftFrame.midX, y: leftFrame.midY)
+        let shiftClick = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: view.convert(shiftClickPoint, to: nil),
+                modifierFlags: [.shift],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1.0
+            )
+        )
+        view.mouseDown(with: shiftClick)
+        let selectedStats = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: leftBody))
+        XCTAssertEqual(selectedStats.bottomRightRGBA.a, 255)
+        XCTAssertGreaterThan(selectedStats.bottomRightRGBA.b, selectedStats.bottomRightRGBA.r)
+        XCTAssertGreaterThan(selectedStats.brightPixelCount, 32)
+    }
+
+    func testIntegratedViewOpacityTransitionsUpdateBackgroundWithoutStaleCacheOrDoubleBlending() throws {
+        let renderer = try makeRendererWithPipelinesOrSkip()
+        renderer.updateTerminalAppearance(
+            TerminalAppearanceConfiguration(
+                foreground: RGBColor(red: 230, green: 230, blue: 230),
+                background: RGBColor(red: 0, green: 0, blue: 0),
+                backgroundOpacity: 0.0
+            )
+        )
+
+        let manager = TerminalManager(rows: 24, cols: 80, config: .default)
+        defer { manager.stopAll(waitForExit: true) }
+
+        let terminal = try manager.addTerminal(
+            initialDirectory: NSTemporaryDirectory(),
+            executablePath: "/bin/sleep",
+            executableArguments: ["60"],
+            workspaceName: "WS",
+            fontName: renderer.glyphAtlas.fontName,
+            fontSize: Double(renderer.glyphAtlas.fontSize)
+        )
+        terminal.withModel { model in
+            for (index, scalar) in "OPACITY TRANSITION CHECK".unicodeScalars.enumerated() where index < model.cols {
+                model.grid.setCell(
+                    Cell(codepoint: scalar.value, attributes: .default, width: 1, isWideContinuation: false),
+                    at: 1,
+                    col: index
+                )
+            }
+        }
+
+        let view = IntegratedView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), renderer: renderer, manager: manager)
+        let window = TestScaleWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480))
+        window.contentView = NSView(frame: view.frame)
+        window.contentView?.addSubview(view)
+        let overlay = ScrollbarOverlayView(frame: view.frame)
+        overlay.documentView = ScrollDocumentView(frame: view.bounds)
+        overlay.contentView.postsBoundsChangedNotifications = true
+        view.companionScrollView = overlay
+
+        view.noteTerminalContentActivity(terminal.id)
+        renderFrame(for: view)
+
+        let workspace = try XCTUnwrap(reflectedWorkspaceLayouts(from: view).first)
+        let thumbFrame = try XCTUnwrap(workspace.terminals.first(where: { $0.controllerID == terminal.id })?.thumbnail)
+        let body = thumbFrame.insetBy(dx: 8, dy: 8)
+
+        // 0% background opacity: workspace background (~65% alpha) shows through, text is bright.
+        let stats0 = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: body))
+        XCTAssertGreaterThan(stats0.brightPixelCount, 32)
+        XCTAssertLessThan(stats0.bottomRightRGBA.a, 180)
+
+        // Switch to 100% background opacity: cache must update, background becomes opaque, text stays bright.
+        renderer.updateTerminalAppearance(
+            TerminalAppearanceConfiguration(
+                foreground: RGBColor(red: 230, green: 230, blue: 230),
+                background: RGBColor(red: 0, green: 0, blue: 0),
+                backgroundOpacity: 1.0
+            )
+        )
+        view.applyAppearanceSettings()
+        let stats100 = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: body))
+        XCTAssertEqual(stats100.bottomRightRGBA.a, 255)
+        XCTAssertGreaterThan(stats100.brightPixelCount, 32)
+        XCTAssertGreaterThan(stats100.maxRed, 128)
+
+        // Switch to 50% opacity with non-black background: single alpha blend over 0.65 workspace (~210),
+        // not double-blended (~233), and text remains bright.
+        renderer.updateTerminalAppearance(
+            TerminalAppearanceConfiguration(
+                foreground: RGBColor(red: 230, green: 230, blue: 230),
+                background: RGBColor(red: 32, green: 64, blue: 96),
+                backgroundOpacity: 0.5
+            )
+        )
+        view.applyAppearanceSettings()
+        let stats50 = try XCTUnwrap(view.debugRenderedOverviewPixelStats(in: body))
+        XCTAssertGreaterThan(stats50.brightPixelCount, 32)
+        XCTAssertGreaterThan(stats50.bottomRightRGBA.a, 195)
+        XCTAssertLessThan(stats50.bottomRightRGBA.a, 222)
+        XCTAssertGreaterThan(stats50.bottomRightRGBA.b, stats50.bottomRightRGBA.r)
     }
 
     func testIntegratedViewOutputRedrawIntervalScalesWithVisibleTerminalCount() {

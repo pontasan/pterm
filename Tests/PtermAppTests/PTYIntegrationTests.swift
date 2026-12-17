@@ -3581,10 +3581,7 @@ final class PTYIntegrationTests: XCTestCase {
         }
         wait(for: [echoDisabled], timeout: 1.0)
         controller.sendInput(
-            """
-            /bin/sh -c 'trap "printf \"\(winchMarker)\\\\n\"" WINCH; printf "\(readyMarker)\\n"; while :; do sleep 1; done' &
-            fg %1
-            """
+            "/bin/sh -c 'on_winch() { printf \"%s%s\\n\" \"__NOTIFY_\" \"WINCH__\"; }; trap on_winch WINCH; printf \"%s%s\\n\" \"__NOTIFY_\" \"READY__\"; while :; do sleep 0.02; done'\n"
         )
 
         wait(for: [readyExpectation], timeout: 8.0)
@@ -3606,12 +3603,15 @@ final class PTYIntegrationTests: XCTestCase {
         )
         defer { controller.stop(waitForExit: true) }
 
-        let readyMarker = "__TRIPLE_NOTIFY_READY__"
-        let winchMarker = "__TRIPLE_NOTIFY_WINCH__"
+        let readyMarker = "__TRIPLE_READY__"
         let readyExpectation = expectation(description: "foreground-process-ready-triple-notify")
-        let winchExpectation = expectation(description: "foreground-process-received-third-notify")
+        let firstWinchExpectation = expectation(description: "foreground-process-received-first-notify")
+        let secondWinchExpectation = expectation(description: "foreground-process-received-second-notify")
+        let thirdWinchExpectation = expectation(description: "foreground-process-received-third-notify")
         var readySeen = false
-        var winchSeen = false
+        var firstSeen = false
+        var secondSeen = false
+        var thirdSeen = false
 
         controller.onOutputActivity = {
             let text = controller.allText()
@@ -3619,31 +3619,34 @@ final class PTYIntegrationTests: XCTestCase {
                 readySeen = true
                 readyExpectation.fulfill()
             }
-            if !winchSeen, text.contains(winchMarker) {
-                winchSeen = true
-                winchExpectation.fulfill()
+            if !firstSeen, text.contains("__TW_1__") {
+                firstSeen = true
+                firstWinchExpectation.fulfill()
+            }
+            if !secondSeen, text.contains("__TW_2__") {
+                secondSeen = true
+                secondWinchExpectation.fulfill()
+            }
+            if !thirdSeen, text.contains("__TW_3__") {
+                thirdSeen = true
+                thirdWinchExpectation.fulfill()
             }
         }
 
         try controller.start()
-        controller.sendInput("stty -echo\n")
-        let echoDisabled = expectation(description: "triple-notify-echo-disabled")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            echoDisabled.fulfill()
-        }
-        wait(for: [echoDisabled], timeout: 1.0)
+        // Split marker literals across printf arguments so zsh ZLE's command-line echo never
+        // matches readyMarker before /bin/sh has actually started and installed its WINCH trap.
         controller.sendInput(
-            """
-            /bin/sh -c 'count=0; trap "count=$((count + 1)); if [ \"$count\" -ge 3 ]; then printf \"\(winchMarker)\\\\n\"; fi" WINCH; printf "\(readyMarker)\\n"; while :; do sleep 1; done' &
-            fg %1
-            """
+            "/bin/sh -c 'count=0; on_winch() { count=$((count + 1)); printf \"__TW_%d__\\n\" \"$count\"; }; trap on_winch WINCH; printf \"%s%s\\n\" \"__TRIPLE_\" \"READY__\"; while [ \"$count\" -lt 3 ]; do sleep 0.02; done'\n"
         )
 
         wait(for: [readyExpectation], timeout: 8.0)
         controller.notifyCurrentSizeChanged()
+        wait(for: [firstWinchExpectation], timeout: 3.0)
         controller.notifyCurrentSizeChanged()
+        wait(for: [secondWinchExpectation], timeout: 3.0)
         controller.notifyCurrentSizeChanged()
-        wait(for: [winchExpectation], timeout: 3.0)
+        wait(for: [thirdWinchExpectation], timeout: 3.0)
     }
 
     private static func highestStreamingMarker(in text: String, marker: String) -> Int {

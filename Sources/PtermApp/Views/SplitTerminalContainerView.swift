@@ -130,6 +130,8 @@ final class SplitTerminalContainerView: NSView {
         return scrollViews.first?.terminalView
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+
     override func layout() {
         super.layout()
         layoutGrid()
@@ -386,6 +388,7 @@ final class SplitTerminalContainerView: NSView {
             scrollView.terminalView.fontSizeDidChange()
         }
         needsLayout = true
+        requestRender()
     }
 
     /// Update only the IME overlay without triggering terminal resizes.

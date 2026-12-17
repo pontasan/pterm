@@ -381,23 +381,31 @@ final class OperationMatrixTests: XCTestCase {
 
         case .zoomIn, .zoomOut, .zoomReset:
             let before = h.renderer.glyphAtlas.fontSize
-            let grids = h.manager.terminals.map { c in c.withModel { [$0.rows, $0.cols] } }
-            let fullGrid = [h.manager.fullRows, h.manager.fullCols]
+            let windowFrameBefore = h.window.frame
             XCTAssertTrue(h.perform(action), label)
             switch action {
-            case .zoomIn: XCTAssertEqual(h.renderer.glyphAtlas.fontSize, before + MetalRenderer.fontSizeStep, label)
-            case .zoomOut: XCTAssertEqual(h.renderer.glyphAtlas.fontSize, before - MetalRenderer.fontSizeStep, label)
+            case .zoomIn:
+                XCTAssertEqual(h.renderer.glyphAtlas.fontSize, before + MetalRenderer.fontSizeStep, label)
+            case .zoomOut:
+                XCTAssertEqual(h.renderer.glyphAtlas.fontSize, before - MetalRenderer.fontSizeStep, label)
             default:
                 XCTAssertTrue(h.perform(.zoomIn), label)
                 XCTAssertTrue(h.perform(.zoomReset), label)
                 XCTAssertEqual(h.renderer.glyphAtlas.fontSize, CGFloat(MetalRenderer.defaultFontSize), label)
             }
-            // Zooming resizes the window around the full-size grid, so that an application
-            // filling the window is not resized. Panes sharing the window cannot all keep
-            // their columns at every cell width; the full-size grid is what is kept.
-            XCTAssertEqual([h.manager.fullRows, h.manager.fullCols], fullGrid, label)
-            if h.presentation == .focused {
-                XCTAssertEqual(h.manager.terminals.map { c in c.withModel { [$0.rows, $0.cols] } }, grids, label)
+            // Zooming keeps the window size fixed and recalculates grid dimensions to fit it.
+            XCTAssertEqual(h.window.frame, windowFrameBefore, label)
+            let pad = h.renderer.gridPadding * 2
+            let statusBarHeight = h.allViews.compactMap { $0 as? StatusBarView }.first?.frame.height ?? 0
+            let contentWidth = h.hosted.bounds.width
+            let contentHeight = max(0, h.hosted.bounds.height - statusBarHeight)
+            let expectedFullCols = max(1, Int((contentWidth - pad) / h.renderer.glyphAtlas.cellWidth))
+            let expectedFullRows = max(1, Int((contentHeight - pad) / h.renderer.glyphAtlas.cellHeight))
+            XCTAssertEqual([h.manager.fullRows, h.manager.fullCols], [expectedFullRows, expectedFullCols], label)
+            if let view, let active {
+                let expectedViewCols = max(1, Int((view.bounds.width - pad) / h.renderer.glyphAtlas.cellWidth))
+                let expectedViewRows = max(1, Int((view.bounds.height - pad) / h.renderer.glyphAtlas.cellHeight))
+                XCTAssertEqual(active.withModel { [$0.rows, $0.cols] }, [expectedViewRows, expectedViewCols], label)
             }
             assertNothingChanged()
 

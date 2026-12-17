@@ -412,7 +412,7 @@ final class PTY {
         return pgid
     }
 
-    /// Update terminal size and notify the child process via SIGWINCH.
+    /// Update terminal size and notify the foreground process group via SIGWINCH.
     func resize(rows: UInt16, cols: UInt16) {
         termRows = rows
         termCols = cols
@@ -423,6 +423,9 @@ final class PTY {
 
         guard fd >= 0 else { return }
 
+        var previousWinSize = winsize()
+        let hadWinSize = ioctl(fd, TIOCGWINSZ, &previousWinSize) == 0
+
         var winSize = winsize(
             ws_row: rows,
             ws_col: cols,
@@ -432,8 +435,22 @@ final class PTY {
 
         _ = ioctl(fd, TIOCSWINSZ, &winSize)
 
-        if childPID > 0 {
-            kill(childPID, SIGWINCH)
+        // XNU's TIOCSWINSZ only signals tp->t_pgrp when struct winsize actually changed.
+        // When re-notifying the current geometry (notifyCurrentSizeChanged), signal the
+        // foreground process group explicitly so foreground TUI apps redraw.
+        let fgPGID = tcgetpgrp(fd)
+        let geometryUnchanged = hadWinSize &&
+            previousWinSize.ws_row == rows &&
+            previousWinSize.ws_col == cols
+        if geometryUnchanged {
+            if fgPGID > 0 {
+                _ = killpg(fgPGID, SIGWINCH)
+            } else if childPID > 0 {
+                _ = kill(childPID, SIGWINCH)
+            }
+        }
+        if childPID > 0, fgPGID != childPID {
+            _ = kill(childPID, SIGWINCH)
         }
     }
 
