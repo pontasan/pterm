@@ -1252,4 +1252,411 @@ final class OverviewAndChromeOperationTests: XCTestCase {
             XCTAssertNil(h.delegate.debugCurrentFocusedControllerIDForTesting())
         }
     }
+
+    // MARK: - Overview Minimum Card Width and Title/CPU Truncation Regressions
+
+    func testOverviewTruncateTextAndTypographyMetricsHandleASCIIWideCJKNFDAndZoomedFonts() {
+        let cellAdvance: Float = 14.0 // e.g. 7pt * 2x scale
+
+        // Exact fit: no ellipsis added.
+        XCTAssertEqual(
+            IntegratedView.truncateOverviewText(
+                "panopticon-inspector",
+                availableWidth: 20 * cellAdvance,
+                singleCellAdvance: cellAdvance
+            ),
+            "panopticon-inspector"
+        )
+
+        // Overflow by 2 chars in 21-column budget: 20 ASCII chars + "…" (1 col) = 21 cols.
+        XCTAssertEqual(
+            IntegratedView.truncateOverviewText(
+                "panopticon-inspector-ai",
+                availableWidth: 21 * cellAdvance,
+                singleCellAdvance: cellAdvance
+            ),
+            "panopticon-inspector…"
+        )
+
+        // Full-width Japanese CJK characters (2 columns each): 17-column budget holds 8 CJK chars ("かつて自由にソフ" = 16 cols) + "…" (1 col) = 17 cols.
+        let longJapanese = "かつて自由にソフトウェアを開発していた頃の記録"
+        let truncatedJapanese = IntegratedView.truncateOverviewText(
+            longJapanese,
+            availableWidth: 17 * cellAdvance,
+            singleCellAdvance: cellAdvance
+        )
+        XCTAssertEqual(truncatedJapanese, "かつて自由にソフ…")
+        let truncatedJapaneseCols = truncatedJapanese.reduce(0) { $0 + IntegratedView.characterDisplayColumns($1) }
+        XCTAssertLessThanOrEqual(truncatedJapaneseCols, 17)
+
+        // Odd column budget where next CJK char (width 2) would exceed budget: never overflows maxColumns.
+        let tightJapanese = IntegratedView.truncateOverviewText(
+            "かつて",
+            availableWidth: 4 * cellAdvance,
+            singleCellAdvance: cellAdvance
+        )
+        XCTAssertEqual(tightJapanese, "か…")
+        XCTAssertLessThanOrEqual(
+            tightJapanese.reduce(0) { $0 + IntegratedView.characterDisplayColumns($1) },
+            4
+        )
+
+        // macOS APFS NFD decomposed dakuten/handakuten normalizes to NFC precomposed characters.
+        let nfdFolderName = "フ\u{309A}ロタ\u{3099}クト開発テ\u{3099}ハ\u{3099}ック\u{3099}"
+        let fittedNFD = IntegratedView.truncateOverviewText(
+            nfdFolderName,
+            availableWidth: 22 * cellAdvance,
+            singleCellAdvance: cellAdvance
+        )
+        XCTAssertEqual(fittedNFD, "プロダクト開発デバッグ")
+        XCTAssertEqual(fittedNFD.unicodeScalars.count, 11)
+
+        // Multi-scalar ZWJ emoji grapheme cluster never splits mid-cluster leaving a dangling ZWJ.
+        let zwjTitle = "👨‍👩‍👧‍👦family-project"
+        let truncatedZWJ = IntegratedView.truncateOverviewText(
+            zwjTitle,
+            availableWidth: 6 * cellAdvance,
+            singleCellAdvance: cellAdvance
+        )
+        XCTAssertEqual(truncatedZWJ, "…")
+        XCTAssertFalse(truncatedZWJ.unicodeScalars.contains { $0.value == 0x200D })
+
+        // Zoomed terminal font sizes (e.g. 8pt .. 72pt) keep Overview UI chrome glyph heights bounded inside the 24pt title bar.
+        for fontSize: CGFloat in [8, 11, 14, 24, 48, 72] {
+            let simulatedCellHeight = ceil(fontSize * 1.35)
+            let primaryScale = IntegratedView.uiPrimaryGlyphScale(
+                forAtlasFontSize: fontSize,
+                cellHeight: simulatedCellHeight
+            )
+            let secondaryScale = IntegratedView.uiSecondaryGlyphScale(
+                forAtlasFontSize: fontSize,
+                cellHeight: simulatedCellHeight
+            )
+            XCTAssertLessThanOrEqual(simulatedCellHeight * CGFloat(primaryScale), 18.0 + 0.01)
+            XCTAssertLessThanOrEqual(simulatedCellHeight * CGFloat(secondaryScale), 18.0 + 0.01)
+            let minWidth = IntegratedView.effectiveThumbnailMinWidth(
+                primaryCellWidth: ceil(fontSize * 0.6) * CGFloat(primaryScale),
+                secondaryCellWidth: ceil(fontSize * 0.6) * CGFloat(secondaryScale)
+            )
+            XCTAssertGreaterThanOrEqual(minWidth, 200.0)
+            XCTAssertLessThanOrEqual(minWidth, 320.0)
+        }
+    }
+
+    func testOverviewEnforcesMinimumCardWidthWrapsDenseWorkspacesAndRendersCollisionFreeTitlesAndCPULabelsAcrossScales() throws {
+        try withTemporaryPtermConfig { _ in
+            try withTemporaryDirectory { tempDir in
+                let modals = ModalScript()
+                defer { modals.restore() }
+
+                // Create an APFS directory using NFD decomposed Japanese characters to verify end-to-end directory title normalization.
+                let nfdDirURL = tempDir.appendingPathComponent("フ\u{309A}ロタ\u{3099}クト自由開発ソフトウェア記録環境", isDirectory: true)
+                try FileManager.default.createDirectory(at: nfdDirURL, withIntermediateDirectories: true)
+
+                let renderer = try XCTUnwrap(MetalRenderer(scaleFactor: 2.0))
+                let shaderURL = projectRootURL()
+                    .appendingPathComponent("Sources/PtermApp/Rendering/Shaders/terminal.metal")
+                let shaderSource = try String(contentsOf: shaderURL, encoding: .utf8)
+                let library = try renderer.device.makeLibrary(source: shaderSource, options: nil)
+                renderer.setupPipelines(library: library)
+                renderer.updateFontSize(14.0)
+
+                let manager = TerminalManager(rows: 24, cols: 80, config: .default)
+                defer { manager.stopAll(waitForExit: true) }
+
+                let denseTitles: [(title: String?, dir: String, fontSize: Double)] = [
+                    ("wk", tempDir.path, 14.0),
+                    ("tsreport", tempDir.path, 14.0),
+                    ("mehanaweb", tempDir.path, 14.0),
+                    ("oc_pod", tempDir.path, 14.0),
+                    ("statum-1", tempDir.path, 14.0),
+                    ("oc_pod", tempDir.path, 14.0),
+                    ("kessankun", tempDir.path, 14.0),
+                    ("general-1", tempDir.path, 14.0),
+                    ("cashflow", tempDir.path, 14.0),
+                    ("tabify-ai", tempDir.path, 14.0),
+                    ("general-1", tempDir.path, 14.0),
+                    ("general-1", tempDir.path, 36.0), // Zoomed-in terminal must not blow up title bar chrome
+                    ("かつて自由にソフトウェアを開発していた頃の記録", tempDir.path, 14.0),
+                    (nil, nfdDirURL.path, 14.0) // Directory-derived NFD Japanese title
+                ]
+
+                var denseControllers: [TerminalController] = []
+                for spec in denseTitles {
+                    let controller = try manager.addTerminal(
+                        initialDirectory: spec.dir,
+                        executablePath: "/bin/sleep",
+                        executableArguments: ["60"],
+                        customTitle: spec.title,
+                        workspaceName: "Workspace",
+                        fontName: renderer.glyphAtlas.fontName,
+                        fontSize: spec.fontSize
+                    )
+                    controller.withModel { model in
+                        for (col, scalar) in "LIVE_PREVIEW_OK".unicodeScalars.enumerated() where col < model.cols {
+                            model.grid.setCell(
+                                Cell(codepoint: scalar.value, attributes: .default, width: 1, isWideContinuation: false),
+                                at: 0,
+                                col: col
+                            )
+                        }
+                    }
+                    denseControllers.append(controller)
+                }
+
+                // Verify NFD directory name was normalized to NFC on TerminalController.
+                XCTAssertEqual(denseControllers.last?.title, "プロダクト自由開発ソフトウェア記録環境")
+
+                let sojitzTitles = [
+                    "panopticon-inspector",
+                    "chemical-trading-web",
+                    "panopticon-inspector-ai"
+                ]
+                for title in sojitzTitles {
+                    _ = try manager.addTerminal(
+                        initialDirectory: tempDir.path,
+                        executablePath: "/bin/sleep",
+                        executableArguments: ["60"],
+                        customTitle: title,
+                        workspaceName: "sojitz",
+                        fontName: renderer.glyphAtlas.fontName,
+                        fontSize: 14.0
+                    )
+                }
+
+                let longHeaderWorkspace = "非常に長いワークスペース名_LongWorkspaceHeader_OverflowVerification_ExtraLongProjectNamespace_BeforeAddButton_test2"
+                let test2Titles = ["pterm-ai", "switch-ai", "~"]
+                var mcpWaitingID: UUID?
+                for (idx, title) in test2Titles.enumerated() {
+                    let controller = try manager.addTerminal(
+                        initialDirectory: tempDir.path,
+                        executablePath: "/bin/sleep",
+                        executableArguments: ["60"],
+                        customTitle: title,
+                        workspaceName: longHeaderWorkspace,
+                        fontName: renderer.glyphAtlas.fontName,
+                        fontSize: 14.0
+                    )
+                    if idx == 0 {
+                        mcpWaitingID = controller.id
+                    }
+                }
+
+                final class AdjustableScaleWindow: NSWindow {
+                    var simulatedScale: CGFloat = 2.0
+                    override var backingScaleFactor: CGFloat { simulatedScale }
+                }
+
+                let frame = NSRect(x: 0, y: 0, width: 1699, height: 1120)
+                let hostWindow = AdjustableScaleWindow(
+                    contentRect: frame,
+                    styleMask: [.titled, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                let hostView = NSView(frame: frame)
+                hostWindow.contentView = hostView
+
+                let overview = IntegratedView(frame: frame, renderer: renderer, manager: manager)
+                overview.explicitWorkspaceNames = ["Workspace", "sojitz", longHeaderWorkspace]
+                if let mcpWaitingID {
+                    overview.setAIRoomWaitingTerminalIDs([mcpWaitingID])
+                }
+                overview.cpuUsageProvider = { pid in
+                    // Include 3-digit 100.0% as well as 0.0% to test worst-case CPU label width.
+                    pid % 2 == 0 ? 100.0 : 0.0
+                }
+                hostView.addSubview(overview)
+
+                for scale: CGFloat in [2.0, 1.0, 2.0] {
+                    hostWindow.simulatedScale = scale
+                    overview.viewDidChangeBackingProperties()
+                    let minCardWidth = overview.effectiveThumbnailMinWidth()
+                    XCTAssertGreaterThanOrEqual(minCardWidth, 200.0)
+
+                    let targets = overview.debugHitTargetsForTesting()
+                    XCTAssertEqual(targets.workspaces.count, 3)
+
+                    // 1. Dense 14-terminal workspace must wrap to >= 2 rows and never shrink any card below minCardWidth.
+                    let denseWS = try XCTUnwrap(targets.workspaces.first { $0.name == "Workspace" })
+                    XCTAssertEqual(denseWS.terminals.count, 14)
+                    let distinctRowYs = Set(denseWS.terminals.map { Int(round($0.title.minY)) })
+                    XCTAssertGreaterThanOrEqual(
+                        distinctRowYs.count,
+                        2,
+                        "14 terminals in 1699pt window must wrap into multiple readable rows instead of cramming into 1 tiny row"
+                    )
+
+                    let allTerminals = targets.workspaces.flatMap(\.terminals)
+                    XCTAssertEqual(allTerminals.count, 20)
+
+                    struct PixelCheck {
+                        let rect: NSRect
+                        let expectBrightPixels: Bool
+                        let message: String
+                    }
+                    var pixelChecks: [PixelCheck] = []
+
+                    for terminal in allTerminals {
+                        XCTAssertGreaterThanOrEqual(
+                            terminal.thumbnail.width,
+                            minCardWidth - 0.01,
+                            "Every terminal card must satisfy minimum readable width at scale \(scale)"
+                        )
+                        let plan = try XCTUnwrap(overview.debugTitleBarRenderPlan(for: terminal.id))
+                        XCTAssertFalse(plan.displayTitle.isEmpty)
+                        let cpuRect = try XCTUnwrap(plan.cpuRect)
+                        let gapRect = try XCTUnwrap(plan.separatorGapRect)
+
+                        // Geometric non-overlap invariants:
+                        XCTAssertGreaterThanOrEqual(plan.titleRect.minX, terminal.close.maxX + 3.5)
+                        XCTAssertLessThanOrEqual(plan.titleRect.maxX, cpuRect.minX - 7.5)
+                        XCTAssertGreaterThanOrEqual(gapRect.width, 7.5)
+                        XCTAssertLessThanOrEqual(cpuRect.maxX, terminal.title.maxX - 7.5)
+
+                        pixelChecks.append(PixelCheck(
+                            rect: NSRect(
+                                x: plan.titleRect.minX,
+                                y: terminal.title.minY + 3,
+                                width: max(2, plan.titleRect.width),
+                                height: terminal.title.height - 6
+                            ),
+                            expectBrightPixels: true,
+                            message: "Title '\(plan.displayTitle)' must produce visible glyph pixels at scale \(scale)"
+                        ))
+                        pixelChecks.append(PixelCheck(
+                            rect: NSRect(
+                                x: cpuRect.minX,
+                                y: terminal.title.minY + 3,
+                                width: max(2, cpuRect.width),
+                                height: terminal.title.height - 6
+                            ),
+                            expectBrightPixels: true,
+                            message: "CPU badge '\(plan.cpuText ?? "")' must produce visible glyph pixels at scale \(scale)"
+                        ))
+
+                        let safeGapStart = plan.titleRect.maxX + 2.0
+                        let safeGapEnd = cpuRect.minX - 2.0
+                        XCTAssertGreaterThan(safeGapEnd - safeGapStart, 2.5)
+                        pixelChecks.append(PixelCheck(
+                            rect: NSRect(
+                                x: safeGapStart,
+                                y: terminal.title.minY + 3,
+                                width: safeGapEnd - safeGapStart,
+                                height: terminal.title.height - 6
+                            ),
+                            expectBrightPixels: false,
+                            message: "Zero glyph pixels may bleed into the title-to-CPU separator gap for '\(plan.displayTitle)' at scale \(scale)"
+                        ))
+                    }
+
+                    // 2. Verify inter-card horizontal padding corridors have ZERO leaked glyph pixels (no title overflow across cards).
+                    for workspace in targets.workspaces {
+                        let byRow = Dictionary(grouping: workspace.terminals) { Int(round($0.title.minY)) }
+                        for (_, rowCards) in byRow {
+                            let sorted = rowCards.sorted { $0.title.minX < $1.title.minX }
+                            for pairIndex in 0..<(sorted.count - 1) {
+                                let leftCard = sorted[pairIndex]
+                                let rightCard = sorted[pairIndex + 1]
+                                let corridorMinX = leftCard.title.maxX + 2.5
+                                let corridorMaxX = rightCard.title.minX - 2.5
+                                XCTAssertGreaterThan(corridorMaxX - corridorMinX, 4.0)
+                                pixelChecks.append(PixelCheck(
+                                    rect: NSRect(
+                                        x: corridorMinX,
+                                        y: leftCard.title.minY + 2,
+                                        width: corridorMaxX - corridorMinX,
+                                        height: leftCard.title.height - 4
+                                    ),
+                                    expectBrightPixels: false,
+                                    message: "Zero glyph pixels may overflow outside card border into inter-card gap in workspace '\(workspace.name)' at scale \(scale)"
+                                ))
+                            }
+                        }
+                    }
+
+                    // 3. Verify long workspace header truncates cleanly before the '+' add button.
+                    let longHeaderDisplay = try XCTUnwrap(overview.debugWorkspaceHeaderDisplayText(for: longHeaderWorkspace))
+                    XCTAssertTrue(longHeaderDisplay.hasSuffix("…"))
+                    let longWS = try XCTUnwrap(targets.workspaces.first { $0.name == longHeaderWorkspace })
+                    pixelChecks.append(PixelCheck(
+                        rect: NSRect(
+                            x: longWS.add.minX - 5.5,
+                            y: longWS.header.minY + 3,
+                            width: 3.5,
+                            height: longWS.header.height - 6
+                        ),
+                        expectBrightPixels: false,
+                        message: "Long workspace header must truncate before reaching the '+' button at scale \(scale)"
+                    ))
+
+                    // Render once at this scale and assert every pixel check against the GPU output.
+                    let statsList = try XCTUnwrap(overview.debugRenderedOverviewPixelStats(in: pixelChecks.map(\.rect)))
+                    XCTAssertEqual(statsList.count, pixelChecks.count)
+                    for (check, stats) in zip(pixelChecks, statsList) {
+                        if check.expectBrightPixels {
+                            XCTAssertGreaterThan(stats.brightPixelCount, 0, check.message)
+                        } else {
+                            XCTAssertEqual(stats.brightPixelCount, 0, check.message)
+                        }
+                    }
+                }
+
+                // 4. Multi-row wrapped drag-and-drop: verify there is no dead zone in the vertical padding gap
+                //    between row 0 and row 1, and dragging on the right edge of row 0's last card shows the
+                //    drop indicator on row 0's right edge rather than jumping to row 1's left edge.
+                let wrappedTargets = overview.debugHitTargetsForTesting()
+                let wrappedDense = try XCTUnwrap(wrappedTargets.workspaces.first { $0.name == "Workspace" })
+                let row0Y = wrappedDense.terminals[0].title.minY
+                let row0Cards = wrappedDense.terminals.filter { abs($0.title.minY - row0Y) <= 1.0 }
+                XCTAssertGreaterThanOrEqual(row0Cards.count, 2)
+                XCTAssertLessThan(row0Cards.count, wrappedDense.terminals.count)
+                let row1FirstCard = wrappedDense.terminals[row0Cards.count]
+                let row0FirstFull = row0Cards[0].title.union(row0Cards[0].thumbnail)
+                let row1FirstFull = row1FirstCard.title.union(row1FirstCard.thumbnail)
+
+                // Point just below row 0's bottom border (inside the upper half of the inter-row padding gap):
+                // must target row 0's first slot (index 0), NOT fall through to index 14 at the end of row 2.
+                let upperInterRowGapPoint = NSPoint(
+                    x: row0FirstFull.minX + 8,
+                    y: row0FirstFull.maxY + (row1FirstFull.minY - row0FirstFull.maxY) * 0.25
+                )
+                let upperGapDrop = try XCTUnwrap(overview.debugComputeTerminalDropPositionForTesting(at: upperInterRowGapPoint))
+                XCTAssertEqual(upperGapDrop.workspace, "Workspace")
+                XCTAssertEqual(upperGapDrop.index, 0)
+
+                // Point on the right half of row 0's rightmost card: must target index == row0Cards.count AND
+                // position the visual blue indicator on row 0's right edge (same Y as row 0).
+                let row0LastCard = try XCTUnwrap(row0Cards.last)
+                let row0LastFull = row0LastCard.title.union(row0LastCard.thumbnail)
+                let row0RightEdgePoint = NSPoint(x: row0LastFull.maxX - 4, y: row0LastFull.midY)
+                let row0EndDrop = try XCTUnwrap(overview.debugComputeTerminalDropPositionForTesting(at: row0RightEdgePoint))
+                let row0EndIndicator = try XCTUnwrap(overview.debugComputeTerminalDropIndicatorForTesting(at: row0RightEdgePoint))
+                XCTAssertEqual(row0EndDrop.index, row0Cards.count)
+                XCTAssertEqual(row0EndIndicator.minY, row0LastFull.minY, accuracy: 0.5)
+                XCTAssertGreaterThan(row0EndIndicator.minX, row0LastFull.midX)
+
+                // 5. Extreme renderer zoom (64pt) before Overview layout/render must normalize Overview's UI atlas
+                //    into the native 11..14pt window so UI text never suffers unmipmapped downsampling aliasing.
+                renderer.updateFontSize(64.0)
+                let postZoomStats = try XCTUnwrap(overview.debugRenderedOverviewPixelStats(in: row0Cards[0].title.insetBy(dx: 2, dy: 3)))
+                XCTAssertGreaterThan(postZoomStats.brightPixelCount, 0)
+                XCTAssertLessThanOrEqual(renderer.glyphAtlas.fontSize, 14.0)
+                XCTAssertGreaterThanOrEqual(renderer.glyphAtlas.fontSize, 11.0)
+
+                // 6. Resize the view wider so thumbnail cards grow, and verify cached offscreen thumbnail textures
+                //    regenerate to match the new dimensions and keep rendering terminal body glyphs cleanly.
+                overview.setFrameSize(NSSize(width: 2240, height: 1120))
+                let resizedBodyRect = try XCTUnwrap(overview.debugHitTargetsForTesting().workspaces.first?.terminals.first?.thumbnail)
+                let bodyStats = try XCTUnwrap(overview.debugRenderedOverviewPixelStats(in: resizedBodyRect.insetBy(dx: 6, dy: 6)))
+                XCTAssertGreaterThan(bodyStats.brightPixelCount, 0)
+
+                if let snapshotPath = ProcessInfo.processInfo.environment["PTERM_DEBUG_OVERVIEW_SNAPSHOT_PATH"],
+                   !snapshotPath.isEmpty {
+                    overview.setFrameSize(frame.size)
+                    XCTAssertTrue(overview.debugWriteRenderedOverviewPNGForTesting(to: URL(fileURLWithPath: snapshotPath)))
+                }
+            }
+        }
+    }
 }

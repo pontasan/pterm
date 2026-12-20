@@ -96,6 +96,8 @@ final class IntegratedView: MTKView, NSDraggingSource {
         let explicitWorkspaceNames: [String]
         let terminalIDs: [UUID]
         let workspaceNames: [String]
+        let minimumThumbnailWidthBits: UInt64
+        let secondaryCellWidthBits: UInt64
     }
 
     private struct WorkspaceSection {
@@ -124,11 +126,13 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     private struct TextVertexCacheKey: Hashable {
         let text: String
+        let scaleFactorBits: UInt32
         let glyphScaleBits: UInt32
         let colorBits: (UInt32, UInt32, UInt32, UInt32)
 
         func hash(into hasher: inout Hasher) {
             hasher.combine(text)
+            hasher.combine(scaleFactorBits)
             hasher.combine(glyphScaleBits)
             hasher.combine(colorBits.0)
             hasher.combine(colorBits.1)
@@ -138,6 +142,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
         static func == (lhs: TextVertexCacheKey, rhs: TextVertexCacheKey) -> Bool {
             lhs.text == rhs.text &&
+                lhs.scaleFactorBits == rhs.scaleFactorBits &&
                 lhs.glyphScaleBits == rhs.glyphScaleBits &&
                 lhs.colorBits.0 == rhs.colorBits.0 &&
                 lhs.colorBits.1 == rhs.colorBits.1 &&
@@ -565,14 +570,133 @@ final class IntegratedView: MTKView, NSDraggingSource {
         static let addButtonSize: CGFloat = 40
         static let cornerRadius: CGFloat = 6
         static let titleFontSize: CGFloat = 11
+        static let minUITitleFontSize: CGFloat = 9.35
+        static let maxUITitleFontSize: CGFloat = 12.0
+        static let minUISecondaryFontSize: CGFloat = 8.8
+        static let maxUISecondaryFontSize: CGFloat = 11.2
+        static let titleTextLeadingOffset: CGFloat = closeButtonSize + 8
+        static let titleTrailingPadding: CGFloat = 8
+        static let titleCPUGap: CGFloat = 8
+        static let minimumReadableTitleColumns: Int = 14
+        static let reservedCPUStatusColumns: Int = 11
         static let borderWidth: CGFloat = 1.5
         static let selectedBorderWidth: CGFloat = 3.0
         static let workspaceBorderWidth: CGFloat = 1.0
         /// Thumbnail aspect ratio (4:3).
         static let thumbnailAspectRatio: CGFloat = 320.0 / 240.0
         /// Thumbnail width bounds (points).
-        static let thumbnailMinWidth: CGFloat = 80
+        static let thumbnailMinWidth: CGFloat = 200
         static let thumbnailMaxWidth: CGFloat = 320
+    }
+
+    static func uiPrimaryGlyphScale(forAtlasFontSize fontSize: CGFloat, cellHeight: CGFloat) -> Float {
+        let safeFontSize = max(fontSize, 1.0)
+        let targetFontSize = min(Layout.maxUITitleFontSize, max(Layout.minUITitleFontSize, safeFontSize * 0.85))
+        let fontScale = targetFontSize / safeFontSize
+        guard cellHeight > 0 else { return Float(fontScale) }
+        let maxLineHeight = max(8.0, Layout.titleBarHeight - 6.0)
+        return Float(min(fontScale, maxLineHeight / cellHeight))
+    }
+
+    static func uiSecondaryGlyphScale(forAtlasFontSize fontSize: CGFloat, cellHeight: CGFloat) -> Float {
+        let safeFontSize = max(fontSize, 1.0)
+        let targetFontSize = min(Layout.maxUISecondaryFontSize, max(Layout.minUISecondaryFontSize, safeFontSize * 0.80))
+        let fontScale = targetFontSize / safeFontSize
+        guard cellHeight > 0 else { return Float(fontScale) }
+        let maxLineHeight = max(8.0, Layout.titleBarHeight - 6.0)
+        return Float(min(fontScale, maxLineHeight / cellHeight))
+    }
+
+    static func effectiveThumbnailMinWidth(
+        primaryCellWidth: CGFloat,
+        secondaryCellWidth: CGFloat
+    ) -> CGFloat {
+        let readableTitleWidth = CGFloat(Layout.minimumReadableTitleColumns) * max(primaryCellWidth, 0)
+        let reservedCPUWidth = CGFloat(Layout.reservedCPUStatusColumns) * max(secondaryCellWidth, 0)
+        let requiredTitleBarWidth = ceil(
+            Layout.titleTextLeadingOffset +
+            readableTitleWidth +
+            Layout.titleCPUGap +
+            reservedCPUWidth +
+            Layout.titleTrailingPadding
+        )
+        return min(Layout.thumbnailMaxWidth, max(Layout.thumbnailMinWidth, requiredTitleBarWidth))
+    }
+
+    static func characterDisplayColumns(_ character: Character) -> Int {
+        var columns = 0
+        var hasVisibleScalar = false
+        for scalar in character.unicodeScalars {
+            let width = CharacterWidth.width(of: scalar.value)
+            if width > 0 {
+                columns += width
+                hasVisibleScalar = true
+            }
+        }
+        return hasVisibleScalar ? columns : 0
+    }
+
+    static func truncateOverviewText(
+        _ text: String,
+        availableWidth: Float,
+        singleCellAdvance: Float
+    ) -> String {
+        let normalized = text.precomposedStringWithCanonicalMapping
+        guard !normalized.isEmpty, availableWidth > 0, singleCellAdvance > 0 else { return "" }
+        let maxColumns = Int(floor(availableWidth / singleCellAdvance))
+        guard maxColumns > 0 else { return "" }
+
+        var totalColumns = 0
+        for character in normalized {
+            totalColumns += characterDisplayColumns(character)
+        }
+        if totalColumns <= maxColumns {
+            return normalized
+        }
+
+        let ellipsis: Character = "…"
+        let ellipsisColumns = max(characterDisplayColumns(ellipsis), 1)
+        guard maxColumns >= ellipsisColumns else { return "" }
+        if maxColumns == ellipsisColumns {
+            return String(ellipsis)
+        }
+
+        let columnBudget = maxColumns - ellipsisColumns
+        var consumedColumns = 0
+        var prefix = String()
+        prefix.reserveCapacity(min(normalized.count, maxColumns + 1))
+        for character in normalized {
+            let cols = characterDisplayColumns(character)
+            if consumedColumns + cols > columnBudget {
+                break
+            }
+            prefix.append(character)
+            consumedColumns += cols
+        }
+        prefix.append(ellipsis)
+        return prefix
+    }
+
+    private var currentUIPrimaryGlyphScale: Float {
+        Self.uiPrimaryGlyphScale(
+            forAtlasFontSize: renderer.glyphAtlas.fontSize,
+            cellHeight: renderer.glyphAtlas.cellHeight
+        )
+    }
+
+    private var currentUISecondaryGlyphScale: Float {
+        Self.uiSecondaryGlyphScale(
+            forAtlasFontSize: renderer.glyphAtlas.fontSize,
+            cellHeight: renderer.glyphAtlas.cellHeight
+        )
+    }
+
+    func effectiveThumbnailMinWidth() -> CGFloat {
+        let cellWidth = renderer.glyphAtlas.cellWidth
+        return Self.effectiveThumbnailMinWidth(
+            primaryCellWidth: cellWidth * CGFloat(currentUIPrimaryGlyphScale),
+            secondaryCellWidth: cellWidth * CGFloat(currentUISecondaryGlyphScale)
+        )
     }
 
     private struct CachePolicy {
@@ -583,10 +707,10 @@ final class IntegratedView: MTKView, NSDraggingSource {
         static let textVertexIdleByteLimit = 256 * 1024
         static let thumbnailVertexFloor = 8
         static let thumbnailVertexPerPreferredTerminal = 2
-        static let thumbnailVertexSoftByteLimit = 12 * 1024 * 1024
-        static let thumbnailVertexMinimumSoftByteLimit = 1 * 1024 * 1024
-        static let thumbnailVertexBytesPerPreferredTerminal = 128 * 1024
-        static let thumbnailVertexIdleByteLimit = 1 * 1024 * 1024
+        static let thumbnailVertexSoftByteLimit = 24 * 1024 * 1024
+        static let thumbnailVertexMinimumSoftByteLimit = 2 * 1024 * 1024
+        static let thumbnailVertexBytesPerPreferredTerminal = 1 * 1024 * 1024
+        static let thumbnailVertexIdleByteLimit = 2 * 1024 * 1024
     }
 
     static func effectiveTextVertexSoftByteLimit(visibleTerminalCount: Int) -> Int {
@@ -961,6 +1085,10 @@ final class IntegratedView: MTKView, NSDraggingSource {
     }
 
     func debugRenderedOverviewPixelStats(in rect: NSRect) -> DebugRenderedPixelStats? {
+        debugRenderedOverviewPixelStats(in: [rect])?.first
+    }
+
+    func debugRenderedOverviewPixelStats(in rects: [NSRect]) -> [DebugRenderedPixelStats]? {
         syncScaleFactorIfNeeded()
         let drawableSize = self.drawableSize
         guard drawableSize.width > 0,
@@ -983,7 +1111,171 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-        return debugPixelStats(in: texture, clippedTo: rect, scaleFactor: Float(renderer.glyphAtlas.scaleFactor))
+        let scaleFactor = Float(renderer.glyphAtlas.scaleFactor)
+        let bytesPerRow = texture.width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * texture.height)
+        texture.getBytes(
+            &bytes,
+            bytesPerRow: bytesPerRow,
+            from: MTLRegionMake2D(0, 0, texture.width, texture.height),
+            mipmapLevel: 0
+        )
+        return rects.map {
+            debugPixelStats(
+                in: bytes,
+                textureWidth: texture.width,
+                textureHeight: texture.height,
+                bytesPerRow: bytesPerRow,
+                clippedTo: $0,
+                scaleFactor: scaleFactor
+            )
+        }
+    }
+
+    struct DebugTitleBarRenderPlan {
+        let displayTitle: String
+        let titleRect: NSRect
+        let cpuText: String?
+        let cpuRect: NSRect?
+        let separatorGapRect: NSRect?
+    }
+
+    func debugTitleBarRenderPlan(for controllerID: UUID) -> DebugTitleBarRenderPlan? {
+        syncScaleFactorIfNeeded()
+        updateLayoutCacheIfNeeded()
+        guard let layout = cachedFlattenedThumbnails.first(where: { $0.controller.id == controllerID }) else {
+            return nil
+        }
+        let sf = Float(renderer.glyphAtlas.scaleFactor)
+        guard sf > 0 else { return nil }
+        let controller = layout.controller
+        let resolved = resolveTitleBarLayout(
+            controllerID: controller.id,
+            title: controller.title,
+            pid: controller.foregroundProcessID ?? controller.processID,
+            shellPID: controller.processID,
+            frame: layout.title,
+            scaleFactor: sf,
+            updateCPUCache: false
+        )
+        let titleRect = NSRect(
+            x: CGFloat(resolved.titleOriginX / sf),
+            y: layout.title.minY,
+            width: CGFloat(resolved.titleVertices.width / sf),
+            height: layout.title.height
+        )
+        let cpuRect: NSRect?
+        let separatorGapRect: NSRect?
+        if let cpuText = resolved.cpuStatusText,
+           let cpuVertices = resolved.cpuVertices,
+           let cpuOriginX = resolved.cpuOriginX {
+            let rect = NSRect(
+                x: CGFloat(cpuOriginX / sf),
+                y: layout.title.minY,
+                width: CGFloat(cpuVertices.width / sf),
+                height: layout.title.height
+            )
+            cpuRect = rect
+            let gapMinX = titleRect.maxX
+            let gapWidth = max(0, rect.minX - gapMinX)
+            separatorGapRect = NSRect(
+                x: gapMinX,
+                y: layout.title.minY,
+                width: gapWidth,
+                height: layout.title.height
+            )
+            _ = cpuText
+        } else {
+            cpuRect = nil
+            separatorGapRect = nil
+        }
+        return DebugTitleBarRenderPlan(
+            displayTitle: resolved.displayTitle,
+            titleRect: titleRect,
+            cpuText: resolved.cpuStatusText,
+            cpuRect: cpuRect,
+            separatorGapRect: separatorGapRect
+        )
+    }
+
+    func debugWorkspaceHeaderDisplayText(for workspaceName: String) -> String? {
+        syncScaleFactorIfNeeded()
+        updateLayoutCacheIfNeeded()
+        guard let workspace = cachedWorkspaceLayouts.first(where: { $0.name == workspaceName }) else {
+            return nil
+        }
+        let sf = Float(renderer.glyphAtlas.scaleFactor)
+        let secondaryScale = currentUISecondaryGlyphScale
+        let textStartX = workspace.headerFrame.minX + Layout.titleTextLeadingOffset
+        let textMaxX = workspace.addFrame.minX - Layout.titleCPUGap
+        let availableWidth = Float(max(0, textMaxX - textStartX)) * sf
+        let singleCellAdvance = Float(renderer.glyphAtlas.cellWidth) * sf * secondaryScale
+        return Self.truncateOverviewText(
+            workspace.name,
+            availableWidth: availableWidth,
+            singleCellAdvance: singleCellAdvance
+        )
+    }
+
+    @discardableResult
+    func debugWriteRenderedOverviewPNGForTesting(to url: URL) -> Bool {
+        syncScaleFactorIfNeeded()
+        let drawableSize = self.drawableSize
+        guard drawableSize.width > 0,
+              drawableSize.height > 0,
+              let texture = makeReadableOverviewTexture(drawableSize: drawableSize),
+              let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {
+            return false
+        }
+
+        let renderPassDescriptor = MTLRenderPassDescriptor()
+        renderPassDescriptor.colorAttachments[0].texture = texture
+        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        renderPassDescriptor.colorAttachments[0].storeAction = .store
+
+        renderOverviewScene(
+            renderPassDescriptor: renderPassDescriptor,
+            commandBuffer: commandBuffer,
+            drawableSize: drawableSize
+        )
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let width = texture.width
+        let height = texture.height
+        let bytesPerRow = width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        texture.getBytes(
+            &bytes,
+            bytesPerRow: bytesPerRow,
+            from: MTLRegionMake2D(0, 0, width, height),
+            mipmapLevel: 0
+        )
+        let colorSpace = MetalRenderer.renderTargetColorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let context = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ),
+        let cgImage = context.makeImage() else {
+            return false
+        }
+        let bitmapRep = NSBitmapImageRep(cgImage: cgImage)
+        guard let pngData = bitmapRep.representation(using: .png, properties: [:]) else {
+            return false
+        }
+        do {
+            try pngData.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func debugEnsureLayoutCache() {
@@ -1082,16 +1374,34 @@ final class IntegratedView: MTKView, NSDraggingSource {
             from: MTLRegionMake2D(0, 0, texture.width, texture.height),
             mipmapLevel: 0
         )
+        return debugPixelStats(
+            in: bytes,
+            textureWidth: texture.width,
+            textureHeight: texture.height,
+            bytesPerRow: bytesPerRow,
+            clippedTo: rect,
+            scaleFactor: scaleFactor
+        )
+    }
+
+    private func debugPixelStats(
+        in bytes: [UInt8],
+        textureWidth: Int,
+        textureHeight: Int,
+        bytesPerRow: Int,
+        clippedTo rect: NSRect?,
+        scaleFactor: Float
+    ) -> DebugRenderedPixelStats {
         let clippedRect: NSRect
         if let rect {
             clippedRect = rect
         } else {
-            clippedRect = NSRect(x: 0, y: 0, width: CGFloat(texture.width) / CGFloat(scaleFactor), height: CGFloat(texture.height) / CGFloat(scaleFactor))
+            clippedRect = NSRect(x: 0, y: 0, width: CGFloat(textureWidth) / CGFloat(scaleFactor), height: CGFloat(textureHeight) / CGFloat(scaleFactor))
         }
         let startX = max(0, Int(floor(clippedRect.minX * CGFloat(scaleFactor))))
-        let endX = min(texture.width, Int(ceil(clippedRect.maxX * CGFloat(scaleFactor))))
+        let endX = min(textureWidth, Int(ceil(clippedRect.maxX * CGFloat(scaleFactor))))
         let startY = max(0, Int(floor(clippedRect.minY * CGFloat(scaleFactor))))
-        let endY = min(texture.height, Int(ceil(clippedRect.maxY * CGFloat(scaleFactor))))
+        let endY = min(textureHeight, Int(ceil(clippedRect.maxY * CGFloat(scaleFactor))))
         guard startX < endX, startY < endY else {
             return DebugRenderedPixelStats(
                 pixelCount: 0,
@@ -1182,6 +1492,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
     func debugInsertOversizedTextVertexCacheEntry(text: String, floatCount: Int) {
         let key = TextVertexCacheKey(
             text: text,
+            scaleFactorBits: Float(renderer.glyphAtlas.scaleFactor).bitPattern,
             glyphScaleBits: Float(1).bitPattern,
             colorBits: (Float(1).bitPattern, Float(1).bitPattern, Float(1).bitPattern, Float(1).bitPattern)
         )
@@ -1204,7 +1515,8 @@ final class IntegratedView: MTKView, NSDraggingSource {
                 thumbnailSize: layout.thumbnail.size,
                 terminalAppearance: renderer.terminalAppearance
             )
-            let pixels = max(1, floatCountPerEntry / 16)
+            // 1 Float (4 bytes) corresponds to 1 BGRA8 pixel (4 bytes).
+            let pixels = max(1, floatCountPerEntry)
             let side = max(1, Int(ceil(sqrt(Double(pixels)))))
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: MetalRenderer.renderTargetPixelFormat,
@@ -1244,6 +1556,12 @@ final class IntegratedView: MTKView, NSDraggingSource {
         applyRenderTargetColorSpace()
         self.registerForDraggedTypes([.string, Self.terminalPasteboardType, Self.workspacePasteboardType])
         self.addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
+        self.textAtlasSignature = TextAtlasSignature(
+            fontName: renderer.glyphAtlas.fontName,
+            fontSize: renderer.glyphAtlas.fontSize,
+            scaleFactor: renderer.glyphAtlas.scaleFactor,
+            atlasRevision: renderer.glyphAtlas.atlasRevision
+        )
 
         updateTrackingArea()
     }
@@ -1387,6 +1705,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
         applyRenderTargetColorSpace()
         if newScale != renderer.glyphAtlas.scaleFactor {
             renderer.glyphAtlas.updateScaleFactor(newScale)
+            invalidateTextVertexCacheIfNeeded()
         }
         _ = syncDrawableSizeToBoundsIfNeeded()
     }
@@ -1502,7 +1821,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
         let viewWidth = bounds.width
         let aspect = Layout.thumbnailAspectRatio
         let maxW = Layout.thumbnailMaxWidth
-        let minW = Layout.thumbnailMinWidth
+        let minW = effectiveThumbnailMinWidth()
 
         // Compute global thumbnail size (used as the upper bound for per-workspace sizing):
         // Determine column count so that thumbnails are ≤ maxWidth, then compute exact width.
@@ -1552,7 +1871,9 @@ final class IntegratedView: MTKView, NSDraggingSource {
             let maxFitCols = max(1, Int(floor(wsContentW / minCellWidth)))
             // Use at most the terminal count
             let cols = max(1, min(terminalCount, maxFitCols))
-            let tw = max(minW, min(maxW, (wsContentW - innerPad * CGFloat(cols)) / CGFloat(cols)))
+            let singleColumnMaxFit = max(1, wsContentW - innerPad)
+            let effectiveCardMinW = min(minW, singleColumnMaxFit)
+            let tw = max(effectiveCardMinW, min(maxW, (wsContentW - innerPad * CGFloat(cols)) / CGFloat(cols)))
             let th = tw / aspect
             let rows = Int(ceil(Double(terminalCount) / Double(cols)))
             return (cols, rows, tw, th)
@@ -1656,7 +1977,7 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
                 // "Select All" / "Deselect" buttons at bottom-right of workspace
                 let selectBtnH: CGFloat = Layout.titleBarHeight
-                let thumbGlyphScale: Float = 0.8
+                let thumbGlyphScale = currentUISecondaryGlyphScale
                 let sf = Float(renderer.glyphAtlas.scaleFactor)
                 let btnPadding: CGFloat = 16
                 let selectAllTextW = CGFloat(cachedTextVertices(for: "Select All", scaleFactor: sf, glyphScale: thumbGlyphScale, color: (1,1,1,1)).width / sf)
@@ -1703,7 +2024,19 @@ final class IntegratedView: MTKView, NSDraggingSource {
             thumbnailSurfaceCache = thumbnailSurfaceCache.filter { preferredTerminalIDs.contains($0.key) }
         }
         if thumbnailSurfaceCache.count > softLimit || cachedThumbnailVertexBytes > softByteLimit {
-            thumbnailSurfaceCache.removeAll()
+            let sortedEntries = thumbnailSurfaceCache.sorted { $0.value.lastRenderTime > $1.value.lastRenderTime }
+            var retained: [UUID: CachedThumbnailSurface] = [:]
+            retained.reserveCapacity(min(softLimit, sortedEntries.count))
+            var retainedBytes = 0
+            for (id, surface) in sortedEntries {
+                let surfaceBytes = surface.byteCount
+                guard retained.count < softLimit, retainedBytes + surfaceBytes <= softByteLimit else {
+                    continue
+                }
+                retained[id] = surface
+                retainedBytes += surfaceBytes
+            }
+            thumbnailSurfaceCache = retained
         }
         if thumbnailSurfaceCache.count < originalCount {
             renderer.releaseOverviewBuffers(for: self)
@@ -1858,7 +2191,20 @@ final class IntegratedView: MTKView, NSDraggingSource {
         )
     }
 
+    private static let minOverviewUIAtlasFontSize: CGFloat = 11.0
+    private static let maxOverviewUIAtlasFontSize: CGFloat = 14.0
+
+    private func normalizeOverviewUIFontIfNeeded() {
+        let currentSize = renderer.glyphAtlas.fontSize
+        let clampedSize = min(Self.maxOverviewUIAtlasFontSize, max(Self.minOverviewUIAtlasFontSize, currentSize))
+        if abs(currentSize - clampedSize) > 0.001 {
+            renderer.updateFont(name: renderer.glyphAtlas.fontName, size: clampedSize)
+        }
+        invalidateTextVertexCacheIfNeeded()
+    }
+
     private func updateLayoutCacheIfNeeded() {
+        normalizeOverviewUIFontIfNeeded()
         addWorkspaceButtonFrame = computeAddWorkspaceButtonFrame()
         let terminals = manager.terminals
         let activeTerminalIDs = Set(terminals.map(\.id))
@@ -1867,11 +2213,15 @@ final class IntegratedView: MTKView, NSDraggingSource {
             let trimmed = $0.sessionSnapshot.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Uncategorized" : trimmed
         }
+        let minThumbWidth = effectiveThumbnailMinWidth()
+        let secondaryCellWidth = renderer.glyphAtlas.cellWidth * CGFloat(currentUISecondaryGlyphScale)
         let geometryKey = LayoutGeometryCacheKey(
             boundsSize: bounds.size,
             explicitWorkspaceNames: explicitWorkspaceNames,
             terminalIDs: terminals.map(\.id),
-            workspaceNames: workspaceNames
+            workspaceNames: workspaceNames,
+            minimumThumbnailWidthBits: Double(minThumbWidth).bitPattern,
+            secondaryCellWidthBits: Double(secondaryCellWidth).bitPattern
         )
 
         if cachedLayoutGeometryKey != geometryKey {
@@ -1974,8 +2324,17 @@ final class IntegratedView: MTKView, NSDraggingSource {
             guard let commandBuffer else {
                 return thumbnailSurfaceCache[controller.id]
             }
-            let texture = thumbnailSurfaceCache[controller.id]?.texture
-                ?? renderer.makeOverviewThumbnailTexture(size: thumbnailSize, scaleFactor: scaleFactor)
+            if renderer.glyphAtlas.fontName != fontSettings.name ||
+                abs(Double(renderer.glyphAtlas.fontSize) - fontSettings.size) > 0.001 {
+                renderer.updateFont(name: fontSettings.name, size: CGFloat(fontSettings.size))
+                invalidateTextVertexCacheIfNeeded()
+            }
+            let expectedWidth = max(1, Int(ceil(thumbnailSize.width * CGFloat(scaleFactor))))
+            let expectedHeight = max(1, Int(ceil(thumbnailSize.height * CGFloat(scaleFactor))))
+            let existingTexture = thumbnailSurfaceCache[controller.id]?.texture
+            let texture = (existingTexture?.width == expectedWidth && existingTexture?.height == expectedHeight)
+                ? existingTexture
+                : renderer.makeOverviewThumbnailTexture(size: thumbnailSize, scaleFactor: scaleFactor)
             guard let texture else { return nil }
             renderer.renderThumbnailToTexture(
                 model: model,
@@ -2785,57 +3144,124 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     // MARK: - Drop Position Calculation
 
-    private func computeTerminalDropPosition(at point: NSPoint) -> (workspace: String, index: Int)? {
+    private struct TerminalDropSlot {
+        let workspace: String
+        let index: Int
+        let indicatorRect: NSRect
+    }
+
+    func debugComputeTerminalDropPositionForTesting(at point: NSPoint) -> (workspace: String, index: Int)? {
+        prepareLayoutForInteractionIfNeeded()
+        guard let slot = computeTerminalDropSlot(at: point) else { return nil }
+        return (slot.workspace, slot.index)
+    }
+
+    func debugComputeTerminalDropIndicatorForTesting(at point: NSPoint) -> NSRect? {
+        prepareLayoutForInteractionIfNeeded()
+        return computeTerminalDropSlot(at: point)?.indicatorRect
+    }
+
+    private func computeTerminalDropSlot(at point: NSPoint) -> TerminalDropSlot? {
+        let lineWidth: CGFloat = 3
         for layout in cachedWorkspaceLayouts {
             guard layout.frame.contains(point) else { continue }
 
             if layout.terminals.isEmpty {
-                return (layout.name, 0)
+                let contentY = layout.headerFrame.maxY + Layout.thumbnailPadding / 2
+                let indicator = NSRect(
+                    x: layout.frame.minX + Layout.thumbnailPadding,
+                    y: contentY,
+                    width: lineWidth,
+                    height: 60
+                )
+                return TerminalDropSlot(workspace: layout.name, index: 0, indicatorRect: indicator)
             }
 
-            // Find closest insertion point
+            struct RowEntry {
+                let index: Int
+                let fullFrame: NSRect
+            }
+            struct VisualRow {
+                var entries: [RowEntry]
+                var minY: CGFloat
+                var maxY: CGFloat
+            }
+
+            var visualRows: [VisualRow] = []
             for (i, thumb) in layout.terminals.enumerated() {
                 let fullFrame = thumb.title.union(thumb.thumbnail)
-                if point.x < fullFrame.midX && point.y < fullFrame.maxY && point.y >= fullFrame.minY {
-                    return (layout.name, i)
-                }
-                // Check if we're at the end of a row
-                let isLastInRow = (i + 1 >= layout.terminals.count) ||
-                    layout.terminals[i + 1].title.origin.y > thumb.title.origin.y + 1
-                if isLastInRow && point.y >= fullFrame.minY && point.y < fullFrame.maxY && point.x >= fullFrame.midX {
-                    return (layout.name, i + 1)
+                if let lastIdx = visualRows.indices.last,
+                   abs(fullFrame.minY - visualRows[lastIdx].minY) <= 1.0 {
+                    visualRows[lastIdx].entries.append(RowEntry(index: i, fullFrame: fullFrame))
+                    visualRows[lastIdx].minY = min(visualRows[lastIdx].minY, fullFrame.minY)
+                    visualRows[lastIdx].maxY = max(visualRows[lastIdx].maxY, fullFrame.maxY)
+                } else {
+                    visualRows.append(VisualRow(
+                        entries: [RowEntry(index: i, fullFrame: fullFrame)],
+                        minY: fullFrame.minY,
+                        maxY: fullFrame.maxY
+                    ))
                 }
             }
 
-            // Below all terminals
-            return (layout.name, layout.terminals.count)
+            let contentTopY = layout.headerFrame.maxY
+            if point.y >= contentTopY {
+                for (rowIdx, row) in visualRows.enumerated() {
+                    let bandMinY = rowIdx == 0
+                        ? contentTopY
+                        : (visualRows[rowIdx - 1].maxY + row.minY) * 0.5
+                    let bandMaxY = rowIdx + 1 < visualRows.count
+                        ? (row.maxY + visualRows[rowIdx + 1].minY) * 0.5
+                        : row.maxY + Layout.thumbnailPadding * 0.5
+                    guard point.y >= bandMinY && point.y < bandMaxY else { continue }
+
+                    for entry in row.entries where point.x < entry.fullFrame.midX {
+                        let indicator = NSRect(
+                            x: entry.fullFrame.minX - lineWidth / 2 - 2,
+                            y: entry.fullFrame.minY,
+                            width: lineWidth,
+                            height: entry.fullFrame.height
+                        )
+                        return TerminalDropSlot(workspace: layout.name, index: entry.index, indicatorRect: indicator)
+                    }
+
+                    if let lastInRow = row.entries.last {
+                        let indicator = NSRect(
+                            x: lastInRow.fullFrame.maxX + 2,
+                            y: lastInRow.fullFrame.minY,
+                            width: lineWidth,
+                            height: lastInRow.fullFrame.height
+                        )
+                        return TerminalDropSlot(
+                            workspace: layout.name,
+                            index: lastInRow.index + 1,
+                            indicatorRect: indicator
+                        )
+                    }
+                }
+            }
+
+            // Header area or below all rows: append after the final terminal in this workspace.
+            let lastThumb = layout.terminals[layout.terminals.count - 1]
+            let lastFullFrame = lastThumb.title.union(lastThumb.thumbnail)
+            let indicator = NSRect(
+                x: lastFullFrame.maxX + 2,
+                y: lastFullFrame.minY,
+                width: lineWidth,
+                height: lastFullFrame.height
+            )
+            return TerminalDropSlot(workspace: layout.name, index: layout.terminals.count, indicatorRect: indicator)
         }
         return nil
     }
 
+    private func computeTerminalDropPosition(at point: NSPoint) -> (workspace: String, index: Int)? {
+        guard let slot = computeTerminalDropSlot(at: point) else { return nil }
+        return (slot.workspace, slot.index)
+    }
+
     private func computeTerminalDropIndicator(at point: NSPoint) -> NSRect? {
-        guard let (workspace, index) = computeTerminalDropPosition(at: point) else { return nil }
-        guard let wsLayout = cachedWorkspaceLayouts.first(where: { $0.name == workspace }) else { return nil }
-
-        let lineWidth: CGFloat = 3
-        if wsLayout.terminals.isEmpty {
-            // Show indicator at start of content area
-            let contentY = wsLayout.headerFrame.maxY + Layout.thumbnailPadding / 2
-            return NSRect(x: wsLayout.frame.minX + Layout.thumbnailPadding,
-                          y: contentY, width: lineWidth, height: 60)
-        }
-
-        if index < wsLayout.terminals.count {
-            let thumb = wsLayout.terminals[index]
-            let fullFrame = thumb.title.union(thumb.thumbnail)
-            return NSRect(x: fullFrame.minX - lineWidth / 2 - 2, y: fullFrame.minY,
-                          width: lineWidth, height: fullFrame.height)
-        } else {
-            let thumb = wsLayout.terminals[wsLayout.terminals.count - 1]
-            let fullFrame = thumb.title.union(thumb.thumbnail)
-            return NSRect(x: fullFrame.maxX + 2, y: fullFrame.minY,
-                          width: lineWidth, height: fullFrame.height)
-        }
+        computeTerminalDropSlot(at: point)?.indicatorRect
     }
 
     private func computeWorkspaceDropIndex(at point: NSPoint) -> Int? {
@@ -2990,8 +3416,11 @@ extension IntegratedView: MTKViewDelegate {
         stagingAtlasGlyphVertices.removeAll(keepingCapacity: true)
         stagingIconVertices.removeAll(keepingCapacity: true)
         stagingCircleVertices.removeAll(keepingCapacity: true)
-        var currentOverviewFontName = renderer.glyphAtlas.fontName
-        var currentOverviewFontSize = renderer.glyphAtlas.fontSize
+        let initialOverviewFontName = renderer.glyphAtlas.fontName
+        let initialOverviewFontSize = min(
+            Self.maxOverviewUIAtlasFontSize,
+            max(Self.minOverviewUIAtlasFontSize, renderer.glyphAtlas.fontSize)
+        )
         stagingPreContentOverlayVertices.reserveCapacity(max(256, cachedVisibleWorkspaceLayouts.count * 120 + cachedVisibleThumbnails.count * 120))
         stagingPostContentOverlayVertices.reserveCapacity(max(256, cachedVisibleWorkspaceLayouts.count * 96 + cachedVisibleThumbnails.count * 96))
         stagingAtlasGlyphVertices.reserveCapacity(max(256, cachedVisibleWorkspaceLayouts.count * 384 + cachedVisibleThumbnails.count * 512))
@@ -3002,14 +3431,6 @@ extension IntegratedView: MTKViewDelegate {
 
         for frame in cachedVisibleThumbnails {
             let controller = frame.controller
-            let fontSettings = controller.persistedFontSettings
-            if currentOverviewFontName != fontSettings.name ||
-                abs(Double(currentOverviewFontSize) - fontSettings.size) > 0.001 {
-                renderer.updateFont(name: fontSettings.name, size: CGFloat(fontSettings.size))
-                currentOverviewFontName = renderer.glyphAtlas.fontName
-                currentOverviewFontSize = renderer.glyphAtlas.fontSize
-                invalidateTextVertexCacheIfNeeded()
-            }
             if let surface = thumbnailSurface(
                 for: controller,
                 thumbnailSize: frame.thumbnail.size,
@@ -3018,6 +3439,11 @@ extension IntegratedView: MTKViewDelegate {
             ) {
                 thumbnailSurfacesForFrame[controller.id] = surface
             }
+        }
+        if renderer.glyphAtlas.fontName != initialOverviewFontName ||
+            abs(renderer.glyphAtlas.fontSize - initialOverviewFontSize) > 0.001 {
+            renderer.updateFont(name: initialOverviewFontName, size: initialOverviewFontSize)
+            invalidateTextVertexCacheIfNeeded()
         }
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(
@@ -3093,23 +3519,9 @@ extension IntegratedView: MTKViewDelegate {
             }
         }
 
-        // 3. Collect terminal titles and close buttons (flushing text glyphs before
-        //    switching the shared glyph atlas font).
+        // 3. Collect terminal titles and close buttons in a single UI glyph batch.
         for frame in cachedVisibleThumbnails {
             let controller = frame.controller
-            let fontSettings = controller.persistedFontSettings
-            if currentOverviewFontName != fontSettings.name ||
-                abs(Double(currentOverviewFontSize) - fontSettings.size) > 0.001 {
-                flushOverviewGlyphBatch(
-                    encoder: encoder,
-                    viewportSize: viewportSize,
-                    atlasGlyphVertices: &stagingAtlasGlyphVertices
-                )
-                renderer.updateFont(name: fontSettings.name, size: CGFloat(fontSettings.size))
-                currentOverviewFontName = renderer.glyphAtlas.fontName
-                currentOverviewFontSize = renderer.glyphAtlas.fontSize
-                invalidateTextVertexCacheIfNeeded()
-            }
 
             // Draw title text
             drawTitle(
@@ -3209,28 +3621,6 @@ extension IntegratedView: MTKViewDelegate {
 
         encoder.endEncoding()
         thumbnailRefreshAllowanceForCurrentFrame.removeAll(keepingCapacity: true)
-    }
-
-    private func flushOverviewGlyphBatch(
-        encoder: MTLRenderCommandEncoder,
-        viewportSize: SIMD2<Float>,
-        atlasGlyphVertices: inout [Float]
-    ) {
-        guard !atlasGlyphVertices.isEmpty,
-              let pipeline = renderer.glyphPipeline,
-              let texture = renderer.glyphAtlas.texture,
-              let buf = renderer.makeTemporaryBuffer(vertices: atlasGlyphVertices) else {
-            atlasGlyphVertices.removeAll(keepingCapacity: true)
-            return
-        }
-        var uniforms = MetalRenderer.MetalUniforms(viewportSize: viewportSize, cursorOpacity: 0, time: 0)
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setVertexBuffer(buf, offset: 0, index: 0)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MetalRenderer.MetalUniforms>.size, index: 1)
-        encoder.setFragmentTexture(texture, index: 0)
-        encoder.setFragmentSamplerState(renderer.samplerState, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: atlasGlyphVertices.count / 12)
-        atlasGlyphVertices.removeAll(keepingCapacity: true)
     }
 
     private func updateRenderLoopState() {
@@ -3516,6 +3906,7 @@ extension IntegratedView: MTKViewDelegate {
         drawWorkspaceHeaderText(
             text: workspace.name,
             frame: workspace.headerFrame,
+            addButtonMinX: workspace.addFrame.minX,
             scaleFactor: scaleFactor,
             viewportSize: viewportSize,
             glyphVertices: &glyphVertices
@@ -3569,14 +3960,25 @@ extension IntegratedView: MTKViewDelegate {
     private func drawWorkspaceHeaderText(
         text: String,
         frame: NSRect,
+        addButtonMinX: CGFloat,
         scaleFactor: Float,
         viewportSize: SIMD2<Float>,
         glyphVertices: inout [Float]
     ) {
-        let textX = frame.minX + Layout.closeButtonSize + 8
+        let textX = frame.minX + Layout.titleTextLeadingOffset
+        let textMaxX = addButtonMinX - Layout.titleCPUGap
+        let availableWidth = Float(max(0, textMaxX - textX)) * scaleFactor
+        let secondaryScale = currentUISecondaryGlyphScale
+        let singleCellAdvance = Float(renderer.glyphAtlas.cellWidth) * scaleFactor * secondaryScale
+        let displayText = Self.truncateOverviewText(
+            text,
+            availableWidth: availableWidth,
+            singleCellAdvance: singleCellAdvance
+        )
+        guard !displayText.isEmpty else { return }
         drawRightAlignedTitleText(
-            text: text,
-            frame: NSRect(x: textX, y: frame.minY, width: frame.width - Layout.closeButtonSize - 8, height: frame.height),
+            text: displayText,
+            frame: NSRect(x: textX, y: frame.minY, width: max(0, textMaxX - textX), height: frame.height),
             scaleFactor: scaleFactor,
             viewportSize: viewportSize,
             color: Self.uiWorkspaceHeaderTextColor(alpha: 1.0),
@@ -3585,44 +3987,38 @@ extension IntegratedView: MTKViewDelegate {
         )
     }
 
-    private func drawTitle(
+    private struct ResolvedTitleBarLayout {
+        let displayTitle: String
+        let titleOriginX: Float
+        let titleVertices: CachedTextVertices
+        let cpuStatusText: String?
+        let cpuOriginX: Float?
+        let cpuVertices: CachedTextVertices?
+    }
+
+    private func resolveTitleBarLayout(
         controllerID: UUID,
         title: String,
         pid: pid_t,
         shellPID: pid_t,
         frame: NSRect,
         scaleFactor: Float,
-        viewportSize: SIMD2<Float>,
-        glyphVertices: inout [Float]
-    ) {
-        let maxChars = Int(frame.width / renderer.glyphAtlas.cellWidth) - 2 // Leave room for close button
-        let rawTitle = aiRoomWaitingTerminalIDs.contains(controllerID) ? "[MCP] \(title)" : title
-        let displayTitle = String(rawTitle.prefix(max(0, maxChars)))
-        let titleVertices = textVertices(
-            for: displayTitle,
-            scaleFactor: scaleFactor,
-            glyphScale: 0.85,
-            color: aiRoomWaitingTerminalIDs.contains(controllerID)
-                ? (0.65, 0.82, 1.0, 1.0)
-                : Self.uiTitleTextColor(alpha: 1.0),
-            useCache: true
-        )
-        appendTranslatedVertices(
-            titleVertices.vertices,
-            dx: Float(frame.origin.x + Layout.closeButtonSize + 8) * scaleFactor,
-            dy: Self.verticallyCenteredTextOriginY(
-                frame: frame,
-                scaleFactor: scaleFactor,
-                contentMinY: titleVertices.minY,
-                contentHeight: titleVertices.height
-            ),
-            to: &glyphVertices
-        )
-
+        updateCPUCache: Bool
+    ) -> ResolvedTitleBarLayout {
         let cpuStatusText: String?
-        if isOverviewScrolling {
-            let cached = cachedCPUStatusByTerminalID[controllerID]
-            cpuStatusText = (cached?.pid == pid && cached?.shellPID == shellPID) ? cached?.text : nil
+        if isOverviewScrolling || !updateCPUCache {
+            if let usage = (!isOverviewScrolling ? cpuUsageProvider?(pid) : nil), usage >= 0 {
+                let text = String(format: "CPU: %.1f%%", usage)
+                if updateCPUCache {
+                    cacheCPUStatus(controllerID: controllerID, pid: pid, shellPID: shellPID, text: text)
+                }
+                cpuStatusText = text
+            } else if !isOverviewScrolling && !updateCPUCache && pid != shellPID {
+                cpuStatusText = "CPU: N/A"
+            } else {
+                let cached = cachedCPUStatusByTerminalID[controllerID]
+                cpuStatusText = (cached?.pid == pid && cached?.shellPID == shellPID) ? cached?.text : nil
+            }
         } else if let usage = cpuUsageProvider?(pid), usage >= 0 {
             let text = String(format: "CPU: %.1f%%", usage)
             cacheCPUStatus(controllerID: controllerID, pid: pid, shellPID: shellPID, text: text)
@@ -3636,14 +4032,106 @@ extension IntegratedView: MTKViewDelegate {
             cpuStatusText = nil
         }
 
+        let primaryScale = currentUIPrimaryGlyphScale
+        let secondaryScale = currentUISecondaryGlyphScale
+        let titleOriginX = Float(frame.minX + Layout.titleTextLeadingOffset) * scaleFactor
+        let trailingEdgeX = Float(frame.maxX - Layout.titleTrailingPadding) * scaleFactor
+
+        var resolvedCPUVertices: CachedTextVertices?
+        var resolvedCPUOriginX: Float?
+        let availableTitleWidth: Float
+
         if let cpuStatusText {
-            drawRightAlignedTitleText(
-                text: cpuStatusText,
-                frame: frame,
+            let cpuVerts = textVertices(
+                for: cpuStatusText,
                 scaleFactor: scaleFactor,
-                viewportSize: viewportSize,
-                useCache: false,
-                glyphVertices: &glyphVertices
+                glyphScale: secondaryScale,
+                color: Self.uiSecondaryTitleTextColor(alpha: 1.0),
+                useCache: false
+            )
+            let candidateCPUOriginX = trailingEdgeX - cpuVerts.width
+            if candidateCPUOriginX >= titleOriginX {
+                resolvedCPUVertices = cpuVerts
+                resolvedCPUOriginX = candidateCPUOriginX
+                availableTitleWidth = max(0, candidateCPUOriginX - Float(Layout.titleCPUGap) * scaleFactor - titleOriginX)
+            } else {
+                availableTitleWidth = max(0, trailingEdgeX - titleOriginX)
+            }
+        } else {
+            availableTitleWidth = max(0, trailingEdgeX - titleOriginX)
+        }
+
+        let rawTitle = aiRoomWaitingTerminalIDs.contains(controllerID) ? "[MCP] \(title)" : title
+        let singleCellAdvance = Float(renderer.glyphAtlas.cellWidth) * scaleFactor * primaryScale
+        let displayTitle = Self.truncateOverviewText(
+            rawTitle,
+            availableWidth: availableTitleWidth,
+            singleCellAdvance: singleCellAdvance
+        )
+        let titleColor = aiRoomWaitingTerminalIDs.contains(controllerID)
+            ? (Float(0.65), Float(0.82), Float(1.0), Float(1.0))
+            : Self.uiTitleTextColor(alpha: 1.0)
+        let titleVertices = textVertices(
+            for: displayTitle,
+            scaleFactor: scaleFactor,
+            glyphScale: primaryScale,
+            color: titleColor,
+            useCache: true
+        )
+
+        return ResolvedTitleBarLayout(
+            displayTitle: displayTitle,
+            titleOriginX: titleOriginX,
+            titleVertices: titleVertices,
+            cpuStatusText: resolvedCPUVertices != nil ? cpuStatusText : nil,
+            cpuOriginX: resolvedCPUOriginX,
+            cpuVertices: resolvedCPUVertices
+        )
+    }
+
+    private func drawTitle(
+        controllerID: UUID,
+        title: String,
+        pid: pid_t,
+        shellPID: pid_t,
+        frame: NSRect,
+        scaleFactor: Float,
+        viewportSize: SIMD2<Float>,
+        glyphVertices: inout [Float]
+    ) {
+        let resolved = resolveTitleBarLayout(
+            controllerID: controllerID,
+            title: title,
+            pid: pid,
+            shellPID: shellPID,
+            frame: frame,
+            scaleFactor: scaleFactor,
+            updateCPUCache: true
+        )
+        if !resolved.displayTitle.isEmpty {
+            appendTranslatedVertices(
+                resolved.titleVertices.vertices,
+                dx: resolved.titleOriginX,
+                dy: Self.verticallyCenteredTextOriginY(
+                    frame: frame,
+                    scaleFactor: scaleFactor,
+                    contentMinY: resolved.titleVertices.minY,
+                    contentHeight: resolved.titleVertices.height
+                ),
+                to: &glyphVertices
+            )
+        }
+        if let cpuVertices = resolved.cpuVertices, let cpuOriginX = resolved.cpuOriginX {
+            appendTranslatedVertices(
+                cpuVertices.vertices,
+                dx: cpuOriginX,
+                dy: Self.verticallyCenteredTextOriginY(
+                    frame: frame,
+                    scaleFactor: scaleFactor,
+                    contentMinY: cpuVertices.minY,
+                    contentHeight: cpuVertices.height
+                ),
+                to: &glyphVertices
             )
         }
     }
@@ -3658,7 +4146,7 @@ extension IntegratedView: MTKViewDelegate {
         useCache: Bool = true,
         glyphVertices: inout [Float]
     ) {
-        let thumbGlyphScale: Float = 0.8
+        let thumbGlyphScale = currentUISecondaryGlyphScale
         let cached = textVertices(
             for: text,
             scaleFactor: scaleFactor,
@@ -3670,7 +4158,7 @@ extension IntegratedView: MTKViewDelegate {
         if alignment == .left {
             startX = Float(frame.minX) * scaleFactor
         } else {
-            startX = Float(frame.maxX) * scaleFactor - cached.width - 8 * scaleFactor
+            startX = Float(frame.maxX - Layout.titleTrailingPadding) * scaleFactor - cached.width
         }
         let textY = Self.verticallyCenteredTextOriginY(
             frame: frame,
@@ -3738,7 +4226,7 @@ extension IntegratedView: MTKViewDelegate {
                                fg: bgColor, bg: (0, 0, 0, 0))
 
         // Draw horizontally and vertically centered text
-        let thumbGlyphScale: Float = 0.8
+        let thumbGlyphScale = currentUISecondaryGlyphScale
         let cached = cachedTextVertices(for: text, scaleFactor: scaleFactor, glyphScale: thumbGlyphScale, color: fgColor)
         let cellH = Float(renderer.glyphAtlas.cellHeight) * scaleFactor * thumbGlyphScale
         let textWidth = cached.width
@@ -4429,8 +4917,10 @@ extension IntegratedView: MTKViewDelegate {
         glyphScale: Float,
         color: (Float, Float, Float, Float)
     ) -> CachedTextVertices {
+        let normalized = text.precomposedStringWithCanonicalMapping
         let key = TextVertexCacheKey(
-            text: text,
+            text: normalized,
+            scaleFactorBits: scaleFactor.bitPattern,
             glyphScaleBits: glyphScale.bitPattern,
             colorBits: (color.0.bitPattern, color.1.bitPattern, color.2.bitPattern, color.3.bitPattern)
         )
@@ -4439,7 +4929,7 @@ extension IntegratedView: MTKViewDelegate {
         }
 
         let cached = makeTextVertices(
-            for: text,
+            for: normalized,
             scaleFactor: scaleFactor,
             glyphScale: glyphScale,
             color: color
@@ -4455,23 +4945,24 @@ extension IntegratedView: MTKViewDelegate {
         glyphScale: Float,
         color: (Float, Float, Float, Float)
     ) -> CachedTextVertices {
-
-        let chars = Array(text.unicodeScalars)
+        let normalized = text.precomposedStringWithCanonicalMapping
+        let chars = Array(normalized.unicodeScalars)
         let cellW = Float(renderer.glyphAtlas.cellWidth) * scaleFactor * glyphScale
         let cellH = Float(renderer.glyphAtlas.cellHeight) * scaleFactor * glyphScale
         let textY: Float = 0
         var vertices: [Float] = []
         vertices.reserveCapacity(chars.count * 72)
-        var columnOffset: Float = 0
+        var totalColumns = 0
 
         for scalar in chars {
             let cp = scalar.value
-            let characterWidth = max(CharacterWidth.width(of: cp), 1)
-            let x = columnOffset
+            let characterWidth = CharacterWidth.width(of: cp)
+            guard characterWidth > 0 else { continue }
+            let x = Float(totalColumns) * cellW
             guard cp > 0x20,
                   let glyph = renderer.glyphAtlas.glyphInfo(for: cp),
                   glyph.pixelWidth > 0 else {
-                columnOffset += Float(characterWidth) * cellW
+                totalColumns += characterWidth
                 continue
             }
 
@@ -4497,10 +4988,10 @@ extension IntegratedView: MTKViewDelegate {
                 fg: color,
                 bg: (0, 0, 0, 0)
             )
-            columnOffset += Float(characterWidth) * cellW
+            totalColumns += characterWidth
         }
 
-        let glyphWidth = columnOffset
+        let glyphWidth = Float(totalColumns) * cellW
         guard !vertices.isEmpty else {
             return CachedTextVertices(
                 vertices: Array(vertices),

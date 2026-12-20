@@ -10649,10 +10649,10 @@ final class AppKitComponentTests: XCTestCase {
         XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftLimit(preferredTerminalCount: 3), 8)
         XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftLimit(preferredTerminalCount: 12), 24)
 
-        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 0), 1 * 1024 * 1024)
-        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 4), 1 * 1024 * 1024)
-        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 16), 2 * 1024 * 1024)
-        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 128), 12 * 1024 * 1024)
+        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 0), 2 * 1024 * 1024)
+        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 4), 4 * 1024 * 1024)
+        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 16), 16 * 1024 * 1024)
+        XCTAssertEqual(IntegratedView.effectiveThumbnailVertexSoftByteLimit(preferredTerminalCount: 128), 24 * 1024 * 1024)
     }
 
     func testIntegratedViewTerminalListDidChangeWithNoTerminalsReleasesOverviewCachesAndBuffers() throws {

@@ -3583,7 +3583,7 @@ final class TerminalController {
         if expanded == home {
             return "~"
         }
-        return URL(fileURLWithPath: expanded).lastPathComponent
+        return URL(fileURLWithPath: expanded).lastPathComponent.precomposedStringWithCanonicalMapping
     }
 
     private static func findMatches(in cells: [Cell], row: Int, query: String) -> [SearchMatch] {
