@@ -126,6 +126,16 @@ final class TerminalModel {
     private var glInvocation: InvokedCharacterSet = .g0
     private var grInvocation: InvokedCharacterSet = .g1
     private var singleShiftInvocation: InvokedCharacterSet?
+    private var breakSoftWrapOnNextColumnZeroPrint = false
+
+    @inline(__always)
+    private func consumeExplicitColumnZeroWrapBreakIfNeeded() {
+        guard breakSoftWrapOnNextColumnZeroPrint else { return }
+        breakSoftWrapOnNextColumnZeroPrint = false
+        if cursor.col == 0 && !cursor.pendingWrap {
+            grid.setWrapped(cursor.row, false)
+        }
+    }
 
     /// Callback when a line scrolls off the top of the screen (for scrollback)
     var onScrollOut: ((ScrollbackBuffer.BufferedRow) -> Void)?
@@ -892,6 +902,7 @@ final class TerminalModel {
                 )
             )
             if printableCount > 0 {
+                consumeExplicitColumnZeroWrapBreakIfNeeded()
                 var remainingPrintableBase = pointer
                 var remainingPrintableCount = printableCount
 
@@ -1057,6 +1068,7 @@ final class TerminalModel {
 
     private func handleSingleWidthCodepointRun(_ codepoints: UnsafePointer<UInt32>, count: Int) {
         guard count > 0 else { return }
+        consumeExplicitColumnZeroWrapBreakIfNeeded()
         previousPrintableEndsWithZWJ = false
         let attributes = currentPrintAttributes()
         let usesDefaultAttributes = attributes == .default
@@ -1185,6 +1197,7 @@ final class TerminalModel {
 
     private func handleDoubleWidthCodepointRun(_ codepoints: UnsafePointer<UInt32>, count: Int) {
         guard count > 0 else { return }
+        consumeExplicitColumnZeroWrapBreakIfNeeded()
         previousPrintableEndsWithZWJ = false
         let attributes = currentPrintAttributes()
         let usesDefaultAttributes = attributes == .default
@@ -1642,6 +1655,7 @@ final class TerminalModel {
             cursor.row = 0
             cursor.col = 0
             cursor.pendingWrap = false
+            breakSoftWrapOnNextColumnZeroPrint = true
             clampCursorToVisibleLineWidth()
             return "\u{1B}[m\u{1B}[?1h\u{1B}[H".utf8.count
         }
@@ -1711,6 +1725,7 @@ final class TerminalModel {
                     cursor.row = 0
                     cursor.col = 0
                     cursor.pendingWrap = false
+                    breakSoftWrapOnNextColumnZeroPrint = true
                 }
             }
 
@@ -1938,6 +1953,7 @@ final class TerminalModel {
                 cursor.row = min(rows - 1, max(0, parsedParam(params, index: 0, default: 1) - 1))
                 cursor.col = clampColumn(parsedParam(params, index: 1, default: 1) - 1, for: cursor.row)
                 cursor.pendingWrap = false
+                breakSoftWrapOnNextColumnZeroPrint = (cursor.col == 0)
                 return true
             case 0x4B: // EL
                 switch parsedParam(params, index: 0, default: 0) {
@@ -2188,6 +2204,7 @@ final class TerminalModel {
 
     private func handleASCIIByteRun(_ bytes: UnsafePointer<UInt8>, count: Int, containsSpace: Bool) {
         guard count > 0 else { return }
+        consumeExplicitColumnZeroWrapBreakIfNeeded()
         dispatchPrintedASCIIBytes(bytes, count: count)
         previousPrintableEndsWithZWJ = false
 
@@ -2298,6 +2315,9 @@ final class TerminalModel {
         var remainingCount = count
         let visibleCols = cols
         let usesDefaultAttributes = attributes == .default
+        if remainingCount > 0 {
+            consumeExplicitColumnZeroWrapBreakIfNeeded()
+        }
 
         if usesDefaultAttributes {
             while remainingCount > 0 {
@@ -2434,6 +2454,9 @@ final class TerminalModel {
         var remainingCount = count
         let visibleCols = cols
         let usesDefaultAttributes = attributes == .default
+        if remainingCount > 0 {
+            consumeExplicitColumnZeroWrapBreakIfNeeded()
+        }
 
         while remainingCount > 0 {
             if cursor.pendingWrap {
@@ -2532,6 +2555,7 @@ final class TerminalModel {
         }
         guard width >= 0 else { return } // Non-printable
 
+        consumeExplicitColumnZeroWrapBreakIfNeeded()
         dispatchPrintedCodepoint(translatedCodepoint)
 
         if shouldAttemptAppendToPreviousGraphemeCluster(translatedCodepoint, width: width) {
@@ -2918,6 +2942,7 @@ final class TerminalModel {
             cursor.row = min(rows - 1, max(0, Int(row) - 1))
             cursor.col = clampColumn(Int(col) - 1, for: cursor.row)
             cursor.pendingWrap = false
+            breakSoftWrapOnNextColumnZeroPrint = (cursor.col == 0)
 
         case 0x4A: // ED - Erase in Display
             if privateMarker == UInt8(ascii: "?") {
@@ -3001,6 +3026,7 @@ final class TerminalModel {
             let n = vt_parser_param(parser, 0, 1)
             cursor.row = min(rows - 1, max(0, Int(n) - 1))
             cursor.pendingWrap = false
+            breakSoftWrapOnNextColumnZeroPrint = (cursor.col == 0)
 
         case 0x65: // VPR - Line Position Relative
             let n = normalizedCountParameter(parser, index: 0)
@@ -3019,6 +3045,7 @@ final class TerminalModel {
             cursor.row = min(rows - 1, max(0, Int(row) - 1))
             cursor.col = min(cols - 1, max(0, Int(col) - 1))
             cursor.pendingWrap = false
+            breakSoftWrapOnNextColumnZeroPrint = (cursor.col == 0)
 
         case 0x68: // SM - Set Mode
             handleSetMode(parser: parser, privateMarker: privateMarker, set: true)
@@ -3080,6 +3107,7 @@ final class TerminalModel {
             cursor.row = cursor.originMode ? grid.scrollTop : 0
             cursor.col = 0
             cursor.pendingWrap = false
+            breakSoftWrapOnNextColumnZeroPrint = true
 
         case 0x74: // Window manipulation
             handleWindowManipulation(parser: parser)
@@ -3214,6 +3242,9 @@ final class TerminalModel {
             let cell = grid.cell(at: row, col: col)
             if !cell.attributes.decProtected {
                 grid.setCell(.empty, at: row, col: col)
+                if col == 0 {
+                    grid.setWrapped(row, false)
+                }
             }
         }
     }
@@ -3246,6 +3277,7 @@ final class TerminalModel {
                     cursor.originMode = set
                     cursor.row = set ? grid.scrollTop : 0
                     cursor.col = 0
+                    breakSoftWrapOnNextColumnZeroPrint = true
                 case 7: // DECAWM - Auto-Wrap Mode
                     cursor.autoWrapMode = set
                 case 12: // Cursor blink (att610)
@@ -5077,6 +5109,7 @@ final class TerminalModel {
         glInvocation = .g0
         grInvocation = .g1
         singleShiftInvocation = nil
+        breakSoftWrapOnNextColumnZeroPrint = false
         protectedAreaModeEnabled = false
         responseControlsUse8Bit = false
         modifyOtherKeysMode = 0
@@ -5108,6 +5141,7 @@ final class TerminalModel {
         glInvocation = .g0
         grInvocation = .g1
         singleShiftInvocation = nil
+        breakSoftWrapOnNextColumnZeroPrint = false
         protectedAreaModeEnabled = false
         responseControlsUse8Bit = false
         initTabStops()

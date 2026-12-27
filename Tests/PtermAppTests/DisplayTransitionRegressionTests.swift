@@ -688,4 +688,412 @@ final class DisplayTransitionRegressionTests: XCTestCase {
             XCTAssertTrue(text.contains("AFTER_MOVE_OK"))
         }
     }
+
+    // MARK: - 7. Inline Primary-Screen TUIs (Codex / Claude Code) Must Not Corrupt Layout or Shift Cursor Below Input Box
+
+    func testEraseAndCUPResetStaleWrapFlagsAndScrollbackBoundaryDoesNotInvadeInlineTUIViewport() throws {
+        try withTemporaryPtermConfig { _ in
+            let renderer = try makeRendererWithPipelinesOrSkip(scaleFactor: 1.0)
+            let controller = TerminalController(
+                rows: 22,
+                cols: 40,
+                termEnv: "xterm-256color",
+                textEncoding: .utf8,
+                scrollbackInitialCapacity: 65536,
+                scrollbackMaxCapacity: 65536,
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize),
+                initialDirectory: NSTemporaryDirectory(),
+                isTransient: true
+            )
+
+            // 1. Stream a 10-row soft-wrapped paragraph that scrolls 9 rows into scrollback
+            //    and leaves its last wrapped segment at grid[0] (isWrapped(0) == true),
+            //    plus soft-wrapped preview lines across rows 1..18 (setting isWrapped == true on physical rows).
+            let longBlob = String(repeating: "あいうえおかきくけこさしすせそたちつてと", count: 9) // 360 cols -> 9 rows at 40 cols
+            let previewWrapped = String(repeating: "WRAP_PREVIEW_SEGMENT_0123456789_ABCDEFGH", count: 16)
+            controller.debugProcessPTYOutputForTesting(Data((longBlob + "\r\n" + previewWrapped).utf8))
+
+            // 2. Claude Code / Codex clears screen or erases from top/cursor down (\e[H\e[2J or \e[J / \e[2K)
+            //    and renders an inline TUI with header at row 0, blank rows 1..13, and a 4-row prompt box at rows 14..17,
+            //    parking the hardware cursor on the input line (row 15, col 2) with 4 blank rows (18..21) below.
+            let border40 = String(repeating: "─", count: 40)
+            var claudeFrame = "\u{1B}[?2026h\u{1B}[H\u{1B}[2J"
+            claudeFrame += "[*] 5 left · Share Claude Code · /passes"
+            claudeFrame += "\u{1B}[15;1H" + border40
+            claudeFrame += "\u{1B}[16;1H  "
+            claudeFrame += "\u{1B}[17;1H" + border40
+            claudeFrame += "\u{1B}[18;1H  >> bypass permissions on · <- 1 agent"
+            claudeFrame += "\u{1B}[16;3H\u{1B}[?2026l"
+            controller.debugProcessPTYOutputForTesting(Data(claudeFrame.utf8))
+
+            // Every row on the cleared & redrawn TUI screen must have isWrapped == false.
+            controller.withModel { model in
+                for r in 0..<model.rows {
+                    XCTAssertFalse(
+                        model.grid.isWrapped(r),
+                        "Erased/redrawn TUI row \(r) must not retain stale isWrapped == true"
+                    )
+                }
+                XCTAssertEqual(model.cursor.row, 15)
+                XCTAssertEqual(model.cursor.col, 2)
+            }
+
+            // 3. Resize slightly wider (40 -> 44 cols, e.g. display move / split layout sync).
+            //    Old scrollback must NEVER invade row 0, blank rows 1..13 must NOT collapse,
+            //    and the cursor must remain on row 15 inside the input box (between the two borders at rows 14 and 16).
+            controller.resize(rows: 22, cols: 44)
+
+            let rowText: (Int) -> String = { row in
+                controller.withModel { model in
+                    var s = ""
+                    for c in 0..<model.cols {
+                        let cell = model.grid.cell(at: row, col: c)
+                        if cell.isWideContinuation || cell.isWideWrapSpacer { continue }
+                        s.append(cell.renderedString())
+                    }
+                    return s.trimmingCharacters(in: .whitespaces)
+                }
+            }
+
+            XCTAssertEqual(rowText(0), "[*] 5 left · Share Claude Code · /passes", "Old scrollback must never invade row 0 after ED 2 clear")
+            XCTAssertEqual(rowText(14), border40)
+            XCTAssertEqual(rowText(15), "")
+            XCTAssertEqual(rowText(16), border40)
+            XCTAssertEqual(rowText(17), ">> bypass permissions on · <- 1 agent")
+            let cursorAfterWiden = controller.withModel { $0.cursor }
+            XCTAssertEqual(cursorAfterWiden.row, 15, "Input cursor must stay inside the prompt box at row 15, never shift below the status bar")
+            XCTAssertEqual(cursorAfterWiden.col, 2)
+
+            // 4. Also verify genuine scrollback-to-grid soft-wrap boundary with blank rows below prompt:
+            //    Even when grid[0] IS genuinely a soft-wrapped continuation of a 10-row scrollback paragraph,
+            //    widening columns (44 -> 46) must NOT dump 6 old scrollback rows onto the live viewport
+            //    by consuming blank rows below the inline TUI box.
+            let controller2 = TerminalController(
+                rows: 22,
+                cols: 40,
+                termEnv: "xterm-256color",
+                textEncoding: .utf8,
+                scrollbackInitialCapacity: 65536,
+                scrollbackMaxCapacity: 65536,
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize),
+                initialDirectory: NSTemporaryDirectory(),
+                isTransient: true
+            )
+            // Push 10-row soft-wrapped paragraph so 9 rows are in scrollback and last 20 chars sit at grid[0] (isWrapped(0) == true),
+            // followed by inline TUI box at rows 12..15 and 6 blank rows (16..21) below it!
+            let tenRowLine = String(repeating: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", count: 9) + "TAIL_ON_GRID_ROW_ZERO"
+            var stream = tenRowLine + "\r\n"
+            for i in 1..<21 {
+                stream += "history \(i)\r\n"
+            }
+            controller2.debugProcessPTYOutputForTesting(Data(stream.utf8))
+            // Scroll enough so tenRowLine's tail is at grid[0]
+            let controller3 = TerminalController(
+                rows: 22,
+                cols: 40,
+                termEnv: "xterm-256color",
+                textEncoding: .utf8,
+                scrollbackInitialCapacity: 65536,
+                scrollbackMaxCapacity: 65536,
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize),
+                initialDirectory: NSTemporaryDirectory(),
+                isTransient: true
+            )
+            // 9 full wrapped rows (360 chars) + 20 chars on row 10, then scroll 9 rows into scrollback so only the 20-char tail remains at grid[0]!
+            let exactNinePlusTail = String(repeating: "ABCDEFGHIJ0123456789abcdefghij0123456789", count: 9) + "TAIL_AT_GRID_ZERO_!!"
+            var setup3 = exactNinePlusTail
+            for _ in 0..<21 { setup3 += "\r\n" }
+            // Now 9 rows of exactNinePlusTail are in scrollback and its 20-char tail sits at grid[0] (isWrapped(0) == true)!
+            // Draw Codex inline box at rows 12..16 (1-based 13..17), erase below (\e[J), and park cursor at (13, 2), leaving rows 17..21 blank!
+            setup3 += "\u{1B}[13;1H\u{1B}[J"
+            setup3 += "\u{1B}[13;1H" + border40
+            setup3 += "\u{1B}[14;1H> Ask Codex to do anything"
+            setup3 += "\u{1B}[15;1H" + border40
+            setup3 += "\u{1B}[16;1Hgh fast · ~/Developments/workspace/eng-ai"
+            setup3 += "\u{1B}[17;1H<- for agents · ? for shortcuts"
+            setup3 += "\u{1B}[14;3H" // 1-based row 14, col 3 -> 0-based (13, 2)
+            controller3.debugProcessPTYOutputForTesting(Data(setup3.utf8))
+
+            XCTAssertTrue(controller3.withModel { $0.grid.isWrapped(0) }, "Precondition: grid[0] is genuinely soft-wrapped from scrollback")
+            XCTAssertEqual(controller3.withModel { $0.cursor.row }, 13)
+
+            // Widen 40 -> 44 cols while rows stays 22: old scrollback rows must stay in scrollback and NOT push prompt box down into rows 17..21!
+            controller3.resize(rows: 22, cols: 44)
+            let cursor3 = controller3.withModel { $0.cursor }
+            XCTAssertLessThanOrEqual(
+                cursor3.row,
+                13,
+                "Scrollback boundary stitch must not pull scrolled-off rows onto live screen and shift inline TUI cursor down (got row \(cursor3.row))"
+            )
+
+            // 5. Ratatui/Codex-style CUP overwrite WITHOUT \e[2J or \e[2K:
+            //    Overwriting previously soft-wrapped rows via CUP (\e[row;1H) must clear stale wrap flags.
+            let controller4 = TerminalController(
+                rows: 10,
+                cols: 20,
+                termEnv: "xterm-256color",
+                textEncoding: .utf8,
+                scrollbackInitialCapacity: 65536,
+                scrollbackMaxCapacity: 65536,
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize),
+                initialDirectory: NSTemporaryDirectory(),
+                isTransient: true
+            )
+            // Soft-wrap across rows 0..7
+            controller4.debugProcessPTYOutputForTesting(Data(String(repeating: "WRAPPED_TEXT_1234567", count: 8).utf8))
+            // Overwrite rows 4..7 using pure CUP + spaces (no ED/EL!)
+            let border20 = String(repeating: "─", count: 20)
+            let prompt20 = "> Ask Codex         "
+            let footer20 = "gh fast · eng-ai    "
+            var cupOnlyFrame = "\u{1B}[5;1H" + border20
+            cupOnlyFrame += "\u{1B}[6;1H" + prompt20
+            cupOnlyFrame += "\u{1B}[7;1H" + border20
+            cupOnlyFrame += "\u{1B}[8;1H" + footer20
+            cupOnlyFrame += "\u{1B}[6;3H"
+            controller4.debugProcessPTYOutputForTesting(Data(cupOnlyFrame.utf8))
+            controller4.withModel { model in
+                for r in 4...7 {
+                    XCTAssertFalse(model.grid.isWrapped(r), "Pure CUP overwrite on row \(r) must clear stale isWrapped")
+                }
+            }
+
+            // 6. Alternate Screen (?1049h, e.g. agy) clears stale soft-wrap flags on CUP overwrites so full-width TUI borders
+            // reflow cleanly on resize without splicing adjacent CUP-positioned TUI rows or leaking into primary scrollback.
+            let altHarness = TerminalModelHarness(rows: 6, cols: 20)
+            var altScrollOutCount = 0
+            altHarness.model.onScrollOut = { _ in altScrollOutCount += 1 }
+            altHarness.feed("\u{1B}[?1049h" + String(repeating: "W", count: 60) + "\u{1B}[H" + border20 + "\u{1B}[2;1H> agy stable        ")
+            XCTAssertFalse(altHarness.model.grid.isWrapped(1), "CUP overwrite on ?1049h must clear stale isWrapped(1)")
+            XCTAssertFalse(altHarness.model.grid.isWrapped(2), "Right-margin CUP overwrite on ?1049h must clear stale isWrapped(2)")
+            altHarness.model.resize(newRows: 6, newCols: 12)
+            XCTAssertTrue(altHarness.model.grid.isWrapped(1), "20-col border reflows across rows 0..1 at width 12")
+            XCTAssertFalse(altHarness.model.grid.isWrapped(2), "Adjacent CUP-positioned row must stay an independent unwrapped line")
+            XCTAssertEqual(altHarness.model.grid.cell(at: 2, col: 0).codepoint, UInt32(UInt8(ascii: ">")))
+            altHarness.model.resize(newRows: 6, newCols: 24)
+            XCTAssertFalse(altHarness.model.grid.isWrapped(1), "Widening back unwraps border without merging row 1")
+            XCTAssertEqual(altHarness.model.grid.cell(at: 1, col: 0).codepoint, UInt32(UInt8(ascii: ">")))
+            XCTAssertEqual(altScrollOutCount, 0, "Alternate-screen resize must never push rows into primary scrollback")
+        }
+    }
+
+    func testRealPTYInlineCodexAndClaudeStyleTUIInSplitViewStaysAlignedAcrossTransientAndDisplayResizes() throws {
+        try withTemporaryPtermConfig { _ in
+            let renderer = try makeRendererWithPipelinesOrSkip(scaleFactor: 2.0)
+            let manager = TerminalManager(rows: 30, cols: 100, config: .default)
+            let delegate = AppDelegate()
+            let window = PtermWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 960, height: 560),
+                styleMask: WindowChrome.requiredStyleMask.union([.closable, .miniaturizable, .resizable]),
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.debugBackingScaleFactorOverrideForTesting = 2.0
+
+            defer {
+                manager.stopAll(waitForExit: false)
+                delegate.debugEndSessionPersistenceForTesting()
+                window.delegate = nil
+                window.close()
+            }
+
+            // Real PTY Python inline TUI mimicking Codex's custom_terminal.rs:
+            // - Queries TIOCGWINSZ and DSR (\e[6n) on SIGWINCH
+            // - Renders a 5-row inline box (top border, "> input", bottom border, status, shortcuts)
+            // - On keystroke input, performs differential CUP (\e[row;colH) update ONLY on the input row!
+            let inlineTUIScript = """
+            import fcntl, os, select, signal, struct, sys, termios, tty
+            fd = sys.stdin.fileno()
+            tty.setraw(fd)
+            def winsz():
+                s = fcntl.ioctl(fd, termios.TIOCGWINSZ, b'\\x00'*8)
+                r, c, _, _ = struct.unpack('HHHH', s)
+                return r, c
+            def query_cpr():
+                os.write(sys.stdout.fileno(), b'\\x1b[6n')
+                buf = b''
+                while not buf.endswith(b'R'):
+                    r, _, _ = select.select([fd], [], [], 1.0)
+                    if not r: break
+                    buf += os.read(fd, 1)
+                body = buf.decode('latin1').split('[')[-1].rstrip('R')
+                parts = body.split(';')
+                return int(parts[0]) - 1, int(parts[1]) - 1
+            resized = [False]
+            def on_winch(signum, frame):
+                resized[0] = True
+            signal.signal(signal.SIGWINCH, on_winch)
+            rows, cols = winsz()
+            # Emit wrapped history + clear lower viewport + draw inline box anchored near the bottom (rows - 6)
+            os.write(sys.stdout.fileno(), (('HIST_' + 'あいうえお'*10 + '\\r\\n') * max(14, rows)).encode('utf-8'))
+            box_top = max(0, rows - 6)
+            text = ''
+            def full_draw(top, c, txt):
+                line = ('─' * max(1, c))
+                out = f'\\x1b[?2026h\\x1b[{top+1};1H\\x1b[J'
+                out += f'\\x1b[{top+1};1H{line}'
+                out += f'\\x1b[{top+2};1H> {txt}'
+                out += f'\\x1b[{top+3};1H{line}'
+                out += f'\\x1b[{top+4};1Hgh fast · ~/Developments/workspace/eng-ai'[:c+12]
+                out += f'\\x1b[{top+5};1H<- for agents · ? for shortcuts'[:c+12]
+                out += f'\\x1b[{top+2};{3+len(txt)*2 if any(ord(ch)>127 for ch in txt) else 3+len(txt)}H\\x1b[?2026l'
+                os.write(sys.stdout.fileno(), out.encode('utf-8'))
+            full_draw(box_top, cols, text)
+            os.write(sys.stdout.fileno(), b'\\x1b[1;1HREADY_TUI_MARKER')
+            os.write(sys.stdout.fileno(), f'\\x1b[{box_top+2};3H'.encode('ascii'))
+            while True:
+                if resized[0]:
+                    resized[0] = False
+                    rows, cols = winsz()
+                    cr, cc = query_cpr()
+                    box_top = max(0, min(rows - 5, cr - 1))
+                    full_draw(box_top, cols, text)
+                try:
+                    r, _, _ = select.select([fd], [], [], 0.05)
+                except InterruptedError:
+                    continue
+                if not r:
+                    continue
+                ch = os.read(fd, 64)
+                if not ch or b'\\x04' in ch:
+                    break
+                text += ch.decode('utf-8', errors='ignore')
+                # Differential update ONLY on the input line (box_top + 2), exactly like Codex/Claude!
+                col_after = 3 + sum(2 if ord(x) > 127 else 1 for x in text)
+                diff = f'\\x1b[?2026h\\x1b[{box_top+2};3H{text}\\x1b[{box_top+2};{col_after}H\\x1b[?2026l'
+                os.write(sys.stdout.fileno(), diff.encode('utf-8'))
+            """
+
+            let codexPane = try manager.addTerminal(
+                initialDirectory: PTY.shellHomeDirectory,
+                executablePath: "/usr/bin/python3",
+                executableArguments: ["-u", "-c", inlineTUIScript],
+                isTransient: true,
+                workspaceName: "SplitTUI",
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize)
+            )
+            let peerPane = try manager.addTerminal(
+                initialDirectory: PTY.shellHomeDirectory,
+                executablePath: "/bin/sh",
+                executableArguments: ["-c", "stty -echo -isig; exec sleep 86400"],
+                isTransient: true,
+                workspaceName: "SplitTUI",
+                fontName: renderer.glyphAtlas.fontName,
+                fontSize: Double(renderer.glyphAtlas.fontSize)
+            )
+
+            delegate.installProductionWindowForTesting(window: window, renderer: renderer, manager: manager)
+            delegate.switchToSplit([codexPane, peerPane])
+            window.orderFrontRegardless()
+
+            func waitUntil(_ timeout: TimeInterval = 6.0, predicate: () -> Bool) -> Bool {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if predicate() { return true }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+                return predicate()
+            }
+
+            XCTAssertTrue(
+                waitUntil { codexPane.allText().contains("<- for agents") },
+                "Inline TUI failed to start: \(codexPane.allText().debugDescription)"
+            )
+            // Let initial split PTY size settle so appliedPTYSize matches originalSize (just like an active TUI session).
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+
+            // Simulate rapid transient resize (R1,C1) -> smaller (R2,C2) -> back to (R1,C1) within < 50ms
+            // (e.g. layout bounce / display transition / split relayout) where model reflows and trims rows!
+            let originalSize = codexPane.withModel { (rows: $0.rows, cols: $0.cols) }
+            codexPane.resize(rows: max(8, originalSize.rows - 10), cols: max(20, originalSize.cols - 12))
+            codexPane.resize(rows: originalSize.rows, cols: originalSize.cols)
+
+            // Also simulate display move 2.0x -> 1.0x
+            window.debugBackingScaleFactorOverrideForTesting = 1.0
+            delegate.windowDidChangeBackingProperties(Notification(name: NSWindow.didChangeBackingPropertiesNotification, object: window))
+            delegate.windowDidChangeScreen(Notification(name: NSWindow.didChangeScreenNotification, object: window))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+
+            // Now user types Japanese text into Codex pane!
+            codexPane.sendInput("テスト入力OK")
+            XCTAssertTrue(waitUntil { codexPane.allText().contains("テスト入力OK") })
+
+            // Verify visually on grid AND via SplitRenderView GPU offscreen texture:
+            // "テスト入力OK" MUST sit on the exact row between the top "───" border and bottom "───" border,
+            // NEVER below "<- for agents · ? for shortcuts"!
+            var inputRowIndex: Int?
+            var topBorderRowIndex: Int?
+            var bottomBorderRowIndex: Int?
+            var shortcutsRowIndex: Int?
+            codexPane.withModel { model in
+                for r in 0..<model.rows {
+                    var line = ""
+                    for c in 0..<model.cols {
+                        let cell = model.grid.cell(at: r, col: c)
+                        if cell.isWideContinuation || cell.isWideWrapSpacer { continue }
+                        line.append(cell.renderedString())
+                    }
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.contains("テスト入力OK") {
+                        inputRowIndex = r
+                    }
+                    if trimmed.hasPrefix("─────") {
+                        if topBorderRowIndex == nil {
+                            topBorderRowIndex = r
+                        } else {
+                            bottomBorderRowIndex = r
+                        }
+                    }
+                    if trimmed.contains("<- for agents") {
+                        shortcutsRowIndex = r
+                    }
+                }
+            }
+
+            let resolvedTop = try XCTUnwrap(topBorderRowIndex, "Grid: \(codexPane.allText())")
+            let resolvedInput = try XCTUnwrap(inputRowIndex, "Grid: \(codexPane.allText())")
+            let resolvedBottom = try XCTUnwrap(bottomBorderRowIndex, "Grid: \(codexPane.allText())")
+            let resolvedShortcuts = try XCTUnwrap(shortcutsRowIndex, "Grid: \(codexPane.allText())")
+
+            XCTAssertEqual(resolvedInput, resolvedTop + 1, "Typed input must appear on row immediately below top border, not shifted down")
+            XCTAssertEqual(resolvedBottom, resolvedInput + 1, "Bottom border must appear immediately below typed input")
+            XCTAssertLessThan(resolvedInput, resolvedShortcuts, "Typed input must never appear below TUI shortcuts footer")
+
+            // GPU offscreen pixel check on SplitRenderView at 1.0x external display scale
+            let hosted = delegate.debugHostedContentViewForTesting
+            let splitRenderView = try XCTUnwrap(allSubviews(in: hosted).compactMap { $0 as? SplitRenderView }.first)
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: MetalRenderer.renderTargetPixelFormat,
+                width: max(1, Int(splitRenderView.bounds.width.rounded())),
+                height: max(1, Int(splitRenderView.bounds.height.rounded())),
+                mipmapped: false
+            )
+            texDesc.storageMode = .shared
+            texDesc.usage = [.renderTarget, .shaderRead]
+            let splitTex = try XCTUnwrap(renderer.device.makeTexture(descriptor: texDesc))
+            splitRenderView.debugRenderFrameToTextureForTesting(splitTex)
+            try exportTextureAsPNGIfRequested(splitTex, filename: "split_inline_tui_1.0x.png")
+
+            let paneFrame = try XCTUnwrap(splitRenderView.cellRefs.first?.frame)
+            let cellW = renderer.glyphAtlas.cellWidth
+            let cellH = renderer.glyphAtlas.cellHeight
+            let pad = renderer.gridPadding
+            let inputGlyphRect = CGRect(
+                x: paneFrame.minX + pad + 2 * cellW,
+                y: (splitRenderView.bounds.height - paneFrame.maxY) + pad + CGFloat(resolvedInput) * cellH,
+                width: 12 * cellW,
+                height: cellH
+            )
+            XCTAssertGreaterThan(
+                brightPixelCount(in: splitTex, pixelRect: inputGlyphRect),
+                0,
+                "SplitRenderView must render typed Japanese text inside the inline TUI input box"
+            )
+        }
+    }
 }

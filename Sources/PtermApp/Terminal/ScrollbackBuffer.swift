@@ -575,8 +575,9 @@ final class ScrollbackBuffer {
                 lineCells.reserveCapacity((endIdx - startIdx + 1) * max(oldCols, 1))
             }
 
+            let isExtractedContinuationBoundary = extractingTrailingLogicalLine && endIdx == allRows.count - 1
             for r in startIdx...endIdx {
-                let isIntermediate = r < endIdx
+                let isIntermediate = (r < endIdx) || isExtractedContinuationBoundary
                 var rowCells = allRows[r].cells
                 if isIntermediate {
                     if rowCells.count < oldCols {

@@ -2511,7 +2511,7 @@ final class TerminalView: MTKView, NSTextInputClient {
         let delays: [TimeInterval] = [0.05, 0.20]
         deferredResizeNotificationWorkItems = delays.map { delay in
             let workItem = DispatchWorkItem { [weak self, weak controller] in
-                guard let self, let controller, !self.renderingSuppressed else { return }
+                guard let self, let controller, self.terminalController === controller else { return }
                 controller.notifyCurrentSizeChanged()
                 self.requestDisplayUpdate()
             }

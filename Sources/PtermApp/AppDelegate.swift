@@ -1139,10 +1139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func switchToFocused(_ controller: TerminalController) {
         Self.refreshCurrentDirectories(for: [controller])
-        applyRendererSettings(for: controller)
-
         splitContainerView?.detachControllersForPresentationTransition()
         terminalView?.detachControllerForPresentationTransition()
+        applyRendererSettings(for: controller)
 
         // Create focused terminal view wrapped in scroll view
         let sv = TerminalScrollView(frame: presentationHostView().bounds, renderer: renderer)
@@ -1241,12 +1240,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Self.refreshCurrentDirectories(for: orderedControllers)
+        terminalView?.detachControllerForPresentationTransition()
+        splitContainerView?.detachControllersForPresentationTransition()
         if let primaryController = orderedControllers.first {
             applyRendererSettings(for: primaryController)
         }
-
-        terminalView?.detachControllerForPresentationTransition()
-        splitContainerView?.detachControllersForPresentationTransition()
 
         let splitView = SplitTerminalContainerView(frame: presentationHostView().bounds,
                                                    renderer: renderer,

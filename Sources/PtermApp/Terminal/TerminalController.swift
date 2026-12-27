@@ -271,6 +271,7 @@ final class TerminalController {
     private let ptyResizeLock = NSLock()
     private var pendingPTYResizeWorkItem: DispatchWorkItem?
     private var appliedPTYSize: (rows: Int, cols: Int)?
+    private var pendingPTYResizeForceNotify = false
     private var isBatchingParserScrollOut = false
     private var pendingParserScrollOutRows: [ScrollbackBuffer.BufferedRow] = []
     private var pendingParserScrollOffsetDelta = 0
@@ -1709,7 +1710,7 @@ final class TerminalController {
     }
 
     func notifyCurrentSizeChanged() {
-        cancelPendingPTYResize()
+        cancelPendingPTYResize(clearForceNotify: true)
         let currentSize = lock.withReadLock {
             (rows: model.rows, cols: model.cols)
         }
@@ -3365,14 +3366,16 @@ final class TerminalController {
     }
 
     private func scheduleCoalescedPTYResize(rows: Int, cols: Int) {
-        cancelPendingPTYResize()
+        cancelPendingPTYResize(clearForceNotify: false)
         var workItem: DispatchWorkItem?
         workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.ptyResizeLock.withLock {
-                let alreadyApplied = self.appliedPTYSize?.rows == rows &&
-                    self.appliedPTYSize?.cols == cols
-                if !alreadyApplied {
+                let shouldNotify = self.pendingPTYResizeForceNotify ||
+                    self.appliedPTYSize?.rows != rows ||
+                    self.appliedPTYSize?.cols != cols
+                self.pendingPTYResizeForceNotify = false
+                if shouldNotify {
                     self.pty.resize(rows: UInt16(rows), cols: UInt16(cols))
                     self.appliedPTYSize = (rows, cols)
                 }
@@ -3383,6 +3386,7 @@ final class TerminalController {
         }
         guard let workItem else { return }
         ptyResizeLock.withLock {
+            pendingPTYResizeForceNotify = true
             pendingPTYResizeWorkItem = workItem
         }
         DispatchQueue.main.asyncAfter(
@@ -3391,8 +3395,11 @@ final class TerminalController {
         )
     }
 
-    private func cancelPendingPTYResize() {
+    private func cancelPendingPTYResize(clearForceNotify: Bool = true) {
         let pending = ptyResizeLock.withLock { () -> DispatchWorkItem? in
+            if clearForceNotify {
+                pendingPTYResizeForceNotify = false
+            }
             let workItem = pendingPTYResizeWorkItem
             pendingPTYResizeWorkItem = nil
             return workItem

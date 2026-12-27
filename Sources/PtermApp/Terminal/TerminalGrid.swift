@@ -151,6 +151,7 @@ final class TerminalGrid {
             physicalMayContainProtectedCells[physicalRow] = true
         }
         cells[physicalRow * cols + col] = cell
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: col + 1)
         guard tracksPreciseRowEncodingHints else { return }
         markRowEncodingHintDirty(row)
     }
@@ -185,6 +186,7 @@ final class TerminalGrid {
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
         initializeSingleWidthCells(at: offset, codepoints: codepoints, count: count, attributes: attributes)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
         if attributes.decProtected {
             physicalMayContainProtectedCells[physicalRow] = true
         }
@@ -223,11 +225,13 @@ final class TerminalGrid {
                 rowWasBlank: canUseSparseFastPath,
                 endColumn: startCol + count
             )
+            clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
             return
         }
 
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
         guard tracksPreciseRowEncodingHints else {
             initializeSingleWidthDefaultCells(at: offset, codepoints: codepoints, count: count)
             markRowEncodingHintDirty(row)
@@ -274,6 +278,7 @@ final class TerminalGrid {
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
         initializeSingleWidthASCIIBytes(at: offset, bytes: bytes, count: count, attributes: attributes)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
         if attributes.decProtected {
             physicalMayContainProtectedCells[physicalRow] = true
         }
@@ -312,12 +317,14 @@ final class TerminalGrid {
                 rowWasBlank: canUseSparseFastPath,
                 endColumn: startCol + count
             )
+            clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
             return
         }
 
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
         initializeDefaultASCIIBytes(at: offset, bytes: bytes, count: count)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
 
         switch rowEncodingHintStates[physicalRow] {
         case .dirty:
@@ -365,6 +372,7 @@ final class TerminalGrid {
             isWideContinuation: false
         )
         fillCells(cell, count: count, at: offset)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
         if attributes.decProtected {
             physicalMayContainProtectedCells[physicalRow] = true
         }
@@ -404,12 +412,14 @@ final class TerminalGrid {
                 rowWasBlank: canUseSparseFastPath,
                 endColumn: startCol + count
             )
+            clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
             return
         }
 
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
         fillCells(cell, count: count, at: offset)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count)
 
         switch rowEncodingHintStates[physicalRow] {
         case .dirty:
@@ -437,6 +447,7 @@ final class TerminalGrid {
         materializePhysicalRowIfNeeded(physicalRow)
         let offset = physicalRow * cols + startCol
         initializeDoubleWidthCells(at: offset, codepoints: codepoints, count: count, attributes: attributes)
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + count * 2)
         if attributes.decProtected {
             physicalMayContainProtectedCells[physicalRow] = true
         }
@@ -470,6 +481,7 @@ final class TerminalGrid {
         } else {
             physicalSparsePrefixCounts[physicalRow] = 0
         }
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: startCol + writtenCellCount)
         rowEncodingHintStates[physicalRow] = .dirty
     }
 
@@ -494,7 +506,15 @@ final class TerminalGrid {
         }
         physicalBlankRows[physicalRow] = false
         physicalSparsePrefixCounts[physicalRow] = writtenCellCount
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: writtenCellCount)
         rowEncodingHintStates[physicalRow] = .dirty
+    }
+
+    @inline(__always)
+    private func clearNextRowWrapIfTouchingRightMargin(row: Int, endExclusiveCol: Int) {
+        if endExclusiveCol >= cols, row + 1 < rows {
+            physicalWrappedFlags[physicalRow(for: row + 1)] = false
+        }
     }
 
 
@@ -550,6 +570,12 @@ final class TerminalGrid {
         guard start < end else { return }
 
         let physicalRow = physicalRow(for: row)
+        if start == 0 {
+            physicalWrappedFlags[physicalRow] = false
+        }
+        if end == cols, row + 1 < rows {
+            setWrapped(row + 1, false)
+        }
         if start == 0, end == cols {
             setPhysicalRowBlank(physicalRow)
             if tracksPreciseRowEncodingHints {
@@ -601,6 +627,9 @@ final class TerminalGrid {
             for row in top...bottom {
                 clearRow(row)
             }
+            if bottom < rows - 1 {
+                setWrapped(bottom + 1, false)
+            }
             return
         }
 
@@ -617,6 +646,12 @@ final class TerminalGrid {
                 rotateRowOrder(in: top...bottom, leftBy: 1)
                 hasRowPermutation = true
                 clearPhysicalRow(physicalRow(for: bottom))
+                if top > 0 {
+                    setWrapped(top, false)
+                }
+                if bottom < rows - 1 {
+                    setWrapped(bottom + 1, false)
+                }
             }
             hasRowPermutation = true
             debugAssertInternalInvariants()
@@ -650,6 +685,12 @@ final class TerminalGrid {
         for row in (bottom - count + 1)...bottom {
             clearPhysicalRow(physicalRow(for: row))
         }
+        if top > 0 {
+            setWrapped(top, false)
+        }
+        if bottom < rows - 1 {
+            setWrapped(bottom + 1, false)
+        }
         debugAssertInternalInvariants()
     }
 
@@ -664,6 +705,9 @@ final class TerminalGrid {
         if count >= regionHeight {
             for row in top...bottom {
                 clearRow(row)
+            }
+            if bottom < rows - 1 {
+                setWrapped(bottom + 1, false)
             }
             return
         }
@@ -686,6 +730,9 @@ final class TerminalGrid {
                     rowOrderIndex = 0
                 }
             }
+            if count < rows {
+                setWrapped(count, false)
+            }
             debugAssertInternalInvariants()
             return
         }
@@ -697,6 +744,12 @@ final class TerminalGrid {
         // Clear newly exposed lines at top
         for row in top..<(top + count) {
             clearPhysicalRow(physicalRow(for: row))
+        }
+        if top + count <= bottom {
+            setWrapped(top + count, false)
+        }
+        if bottom < rows - 1 {
+            setWrapped(bottom + 1, false)
         }
         debugAssertInternalInvariants()
     }
@@ -790,8 +843,13 @@ final class TerminalGrid {
         let logicalLines = collected.lines
         let cursorLogicalIdx = collected.cursorLineIndex
         let cursorLogicalCol = collected.cursorColumnOffset
+        let leadingPrefixCellCount = collected.leadingPrefixCellCount
 
         // 2. Re-wrap logical lines at new column width while preserving wide-character pairs.
+        //    Segments of line 0 that came entirely from `leadingScrolledPrefix` were already in
+        //    scrollback before this resize and must return directly to scrollback rather than
+        //    invading the live viewport or consuming blank rows below an inline TUI prompt box.
+        var leadingTrimmedRows = [TrimmedRow]()
         var newCells = [Cell]()
         var newWrapped = [Bool]()
         var newLineAttributes = [TerminalLineAttribute]()
@@ -801,32 +859,49 @@ final class TerminalGrid {
 
         for (lineIdx, logicalLine) in logicalLines.enumerated() {
             let wrappedSegments = wrapLogicalLineSegments(logicalLine.cells, cols: newCols)
+            var gridStartSegmentIndex = 0
+            if lineIdx == 0, leadingPrefixCellCount > 0, wrappedSegments.count > 1 {
+                while gridStartSegmentIndex < wrappedSegments.count - 1 {
+                    let seg = wrappedSegments[gridStartSegmentIndex]
+                    guard seg.logicalStart + seg.consumedCount <= leadingPrefixCellCount else { break }
+                    var trimmedCells = seg.cells
+                    if trimmedCells.count < newCols {
+                        trimmedCells.append(contentsOf: repeatElement(Cell.empty, count: newCols - trimmedCells.count))
+                    }
+                    let isSegWrapped = gridStartSegmentIndex == 0 ? logicalLine.startsSoftWrapped : true
+                    leadingTrimmedRows.append(TrimmedRow(cells: trimmedCells, isWrapped: isSegWrapped))
+                    gridStartSegmentIndex += 1
+                }
+            }
+
             let firstSegmentGridRow = newCells.count / newCols
 
-            for (rowInLine, segment) in wrappedSegments.enumerated() {
+            for segIdx in gridStartSegmentIndex..<wrappedSegments.count {
+                let segment = wrappedSegments[segIdx]
                 newCells.append(contentsOf: segment.cells)
                 if segment.cells.count < newCols {
                     newCells.append(contentsOf:
                         repeatElement(Cell.empty, count: newCols - segment.cells.count))
                 }
-                let rowIsWrapped = rowInLine == 0 ? logicalLine.startsSoftWrapped : true
+                let rowIsWrapped = segIdx == 0 ? logicalLine.startsSoftWrapped : true
                 newWrapped.append(rowIsWrapped)
                 newLineAttributes.append(.singleWidth)
             }
 
             if lineIdx == cursorLogicalIdx {
-                let lastSegmentIndex = max(0, wrappedSegments.count - 1)
-                let lastSegmentGridRow = firstSegmentGridRow + lastSegmentIndex
+                let lastSegmentIndex = max(gridStartSegmentIndex, wrappedSegments.count - 1)
+                let lastSegmentGridRow = firstSegmentGridRow + (lastSegmentIndex - gridStartSegmentIndex)
                 if cursorLogicalCol < logicalLine.cells.count {
                     var matchedIndex = lastSegmentIndex
-                    for (segIdx, segment) in wrappedSegments.enumerated() {
+                    for segIdx in gridStartSegmentIndex..<wrappedSegments.count {
+                        let segment = wrappedSegments[segIdx]
                         if cursorLogicalCol < segment.logicalStart + segment.consumedCount {
                             matchedIndex = segIdx
                             break
                         }
                     }
                     let matchedSegment = wrappedSegments[matchedIndex]
-                    newCursorRow = firstSegmentGridRow + matchedIndex
+                    newCursorRow = firstSegmentGridRow + (matchedIndex - gridStartSegmentIndex)
                     newCursorCol = min(newCols - 1, max(0, cursorLogicalCol - matchedSegment.logicalStart))
                     newCursorPendingWrap = false
                 } else {
@@ -867,7 +942,7 @@ final class TerminalGrid {
 
         // 4. Trim or pad to newRows
         var totalRows = newCells.count / newCols
-        var trimmedRows: [TrimmedRow] = []
+        var trimmedRows: [TrimmedRow] = leadingTrimmedRows
 
         // When a wider viewport introduced trailing padding rows below the
         // cursor, consume those rows first on shrink before pushing actual
@@ -952,80 +1027,6 @@ final class TerminalGrid {
             cursorPendingWrap: newCursorPendingWrap && clampedCol == newCols - 1,
             trimmedRows: trimmedRows
         )
-    }
-
-    /// Resize without soft-wrap reflow (used for alternate-screen TUI buffers).
-    func resizeWithoutReflow(newRows: Int, newCols: Int, cursorRow: Int, cursorCol: Int) -> ResizeResult {
-        guard newRows > 0, newCols > 0 else {
-            return ResizeResult(cursorRow: 0, cursorCol: 0, cursorPendingWrap: false, trimmedRows: [])
-        }
-        let dimensions = readableDimensions()
-        let readableRowCount = min(rows, dimensions.rows)
-        var newCells: [Cell] = []
-        newCells.reserveCapacity(newRows * newCols)
-        var newLineAttributes: [TerminalLineAttribute] = []
-        newLineAttributes.reserveCapacity(newRows)
-
-        for row in 0..<newRows {
-            if row < readableRowCount {
-                var rowData = materializedRowCells(row)
-                if rowData.count > newCols {
-                    rowData = Array(rowData.prefix(newCols))
-                    // If cropping sliced off the second half of a wide character at newCols - 1,
-                    // replace the dangling wide lead cell with an empty space.
-                    if newCols > 0, rowData[newCols - 1].width == 2, !rowData[newCols - 1].isWideContinuation {
-                        var blank = Cell.empty
-                        blank.attributes.background = rowData[newCols - 1].attributes.background
-                        rowData[newCols - 1] = blank
-                    }
-                } else if rowData.count < newCols {
-                    rowData.append(contentsOf: repeatElement(Cell.empty, count: newCols - rowData.count))
-                }
-                newCells.append(contentsOf: rowData)
-                newLineAttributes.append(lineAttribute(at: row))
-            } else {
-                newCells.append(contentsOf: repeatElement(Cell.empty, count: newCols))
-                newLineAttributes.append(.singleWidth)
-            }
-        }
-
-        self.rows = newRows
-        self.cols = newCols
-        self.cells = newCells
-        self.emptyRowTemplate = Array(repeating: Cell.empty, count: newCols)
-        self.rowEncodingHintStates = Array(repeating: .dirty, count: newRows)
-        self.rowOrder.removeAll(keepingCapacity: true)
-        self.hasRowPermutation = false
-        self.rowOrderHead = 0
-        self.setWrappedFlags(Array(repeating: false, count: newRows))
-        self.physicalLineAttributes = newLineAttributes
-        self.nonSingleWidthLineCount = newLineAttributes.reduce(into: 0) { count, attribute in
-            if attribute.isDoubleWidth {
-                count += 1
-            }
-        }
-        self.physicalMayContainProtectedCells = stride(from: 0, to: newCells.count, by: newCols).map { start in
-            newCells[start..<(start + newCols)].contains { $0.attributes.decProtected }
-        }
-        self.physicalBlankRows = stride(from: 0, to: newCells.count, by: newCols).map { start in
-            newCells[start..<(start + newCols)].allSatisfy { cell in
-                cell.codepoint == Cell.empty.codepoint &&
-                cell.attributes == .default &&
-                cell.width == Cell.empty.width &&
-                !cell.isWideContinuation
-            }
-        }
-        self.physicalSparsePrefixCounts = Array(repeating: 0, count: newRows)
-        self.scrollTop = 0
-        self.scrollBottom = newRows - 1
-
-        let clampedRow = max(0, min(newRows - 1, cursorRow))
-        var clampedCol = max(0, min(newCols - 1, cursorCol))
-        if clampedCol > 0, newCells[clampedRow * newCols + clampedCol].isWideContinuation {
-            clampedCol -= 1
-        }
-        debugAssertInternalInvariants()
-        return ResizeResult(cursorRow: clampedRow, cursorCol: clampedCol, cursorPendingWrap: false, trimmedRows: [])
     }
 
     /// Simple row-only resize (column count unchanged).
@@ -1153,12 +1154,13 @@ final class TerminalGrid {
         cursorCol: Int,
         cursorPendingWrap: Bool,
         leadingScrolledPrefix: [Cell]
-    ) -> (lines: [ReconstructedLogicalLine], cursorLineIndex: Int, cursorColumnOffset: Int) {
+    ) -> (lines: [ReconstructedLogicalLine], cursorLineIndex: Int, cursorColumnOffset: Int, leadingPrefixCellCount: Int) {
         let dimensions = readableDimensions()
         let rowCount = min(rows, dimensions.rows)
         guard rowCount > 0, cols > 0 else {
             return (
                 [ReconstructedLogicalLine(cells: [], hadWrittenContent: false, startsSoftWrapped: false)],
+                0,
                 0,
                 0
             )
@@ -1238,7 +1240,7 @@ final class TerminalGrid {
             startRow = endRow + 1
         }
 
-        return (logicalLines, cursorLineIndex, cursorColumnOffset)
+        return (logicalLines, cursorLineIndex, cursorColumnOffset, cleanLeadingPrefix.count)
     }
 
     /// Wrap a logical line of cells into rows of the given width without splitting double-width characters.
@@ -1246,12 +1248,12 @@ final class TerminalGrid {
         guard newCols > 0 else {
             return [WrappedLineSegment(cells: [], logicalStart: 0, consumedCount: 0)]
         }
-        if rawLine.isEmpty {
+        var line = rawLine.filter { !$0.isWideWrapSpacer }
+        if line.isEmpty {
             return [WrappedLineSegment(cells: [], logicalStart: 0, consumedCount: 0)]
         }
 
         // Sanitize any corrupted orphaned continuation cells in place so col 0 is never a continuation.
-        var line = rawLine
         var scan = 0
         while scan < line.count {
             if line[scan].isWideContinuation {
@@ -1438,6 +1440,7 @@ final class TerminalGrid {
         for c in col..<min(col + shift, cols) {
             cells[offset + c] = Cell.empty
         }
+        clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: cols)
         markRowEncodingHintDirty(row)
     }
 
@@ -1456,6 +1459,9 @@ final class TerminalGrid {
         // Fill vacated cells at end with empty
         for c in (cols - shift)..<cols {
             cells[offset + c] = Cell.empty
+        }
+        if shift > 0 {
+            clearNextRowWrapIfTouchingRightMargin(row: row, endExclusiveCol: cols)
         }
         markRowEncodingHintDirty(row)
     }
