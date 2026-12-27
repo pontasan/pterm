@@ -3400,8 +3400,11 @@ final class PTYIntegrationTests: XCTestCase {
             let logicalText = "ABCDEFGHIJKLMNOPQRSTUVWX"
             let marker = "__PTERM_WRAP_READY__"
             let scriptURL = directory.appendingPathComponent("paint.sh")
+            // Paint on the primary screen (cleared via CUP + ED 2); primary-screen soft-wrapped
+            // lines reflow immediately on resize, whereas alternate screen (?1049h) is a 2D canvas
+            // that preserves exact row indices without reflowing.
             try """
-            printf '\\033[?1049h\\033[H\\033[2J\(logicalText)\\n\(marker)\\n'
+            printf '\\033[H\\033[2J\(logicalText)\\n\(marker)\\n'
             sleep 1.5
             """.write(to: scriptURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)

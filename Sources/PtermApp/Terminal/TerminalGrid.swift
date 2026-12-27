@@ -103,6 +103,27 @@ final class TerminalGrid {
         self.init(rows: rows, cols: cols, allocateStorage: true)
     }
 
+    /// Create an independent copy of this grid for short-lived coalesced-resize transactions.
+    func clone() -> TerminalGrid {
+        let copy = TerminalGrid(rows: rows, cols: cols, allocateStorage: false)
+        copy.cells = cells
+        copy.emptyRowTemplate = emptyRowTemplate
+        copy.rowEncodingHintStates = rowEncodingHintStates
+        copy.rowOrder = rowOrder
+        copy.hasRowPermutation = hasRowPermutation
+        copy.rowOrderHead = rowOrderHead
+        copy.physicalWrappedFlags = physicalWrappedFlags
+        copy.physicalLineAttributes = physicalLineAttributes
+        copy.nonSingleWidthLineCount = nonSingleWidthLineCount
+        copy.physicalMayContainProtectedCells = physicalMayContainProtectedCells
+        copy.physicalBlankRows = physicalBlankRows
+        copy.physicalSparsePrefixCounts = physicalSparsePrefixCounts
+        copy.scrollTop = scrollTop
+        copy.scrollBottom = scrollBottom
+        copy.tracksPreciseRowEncodingHints = tracksPreciseRowEncodingHints
+        return copy
+    }
+
     private init(rows: Int, cols: Int, allocateStorage: Bool) {
         self.rows = rows
         self.cols = cols
@@ -778,20 +799,39 @@ final class TerminalGrid {
         let cursorRow: Int
         let cursorCol: Int
         let cursorPendingWrap: Bool
+        let savedCursorRow: Int?
+        let savedCursorCol: Int?
         /// Rows that were pushed off the top of the grid.
         /// These should be saved to scrollback to prevent data loss.
         let trimmedRows: [TrimmedRow]
+        /// Number of leading entries in `trimmedRows` that originated from
+        /// `leadingScrolledPrefix` (already stored in scrollback before this resize).
+        let leadingTrimmedRowCount: Int
+        /// Number of rows pulled back from scrollback into the top of the grid.
+        let pulledScrollbackRowCount: Int
+
+        var viewportTrimmedRowCount: Int {
+            max(0, trimmedRows.count - leadingTrimmedRowCount)
+        }
 
         init(
             cursorRow: Int,
             cursorCol: Int,
             cursorPendingWrap: Bool = false,
-            trimmedRows: [TrimmedRow]
+            savedCursorRow: Int? = nil,
+            savedCursorCol: Int? = nil,
+            trimmedRows: [TrimmedRow],
+            leadingTrimmedRowCount: Int = 0,
+            pulledScrollbackRowCount: Int = 0
         ) {
             self.cursorRow = cursorRow
             self.cursorCol = cursorCol
             self.cursorPendingWrap = cursorPendingWrap
+            self.savedCursorRow = savedCursorRow
+            self.savedCursorCol = savedCursorCol
             self.trimmedRows = trimmedRows
+            self.leadingTrimmedRowCount = leadingTrimmedRowCount
+            self.pulledScrollbackRowCount = pulledScrollbackRowCount
         }
     }
 
@@ -807,6 +847,119 @@ final class TerminalGrid {
         let consumedCount: Int
     }
 
+    private static func normalizePulledRowCells(_ rawCells: [Cell], toWidth targetCols: Int) -> [Cell] {
+        guard targetCols > 0 else { return [] }
+        if rawCells.count == targetCols {
+            return rawCells
+        }
+        if rawCells.count < targetCols {
+            var padded = rawCells
+            padded.reserveCapacity(targetCols)
+            padded.append(contentsOf: repeatElement(Cell.empty, count: targetCols - rawCells.count))
+            return padded
+        }
+        var cropped = Array(rawCells.prefix(targetCols))
+        if let last = cropped.last, last.width == 2 && !last.isWideContinuation {
+            cropped[targetCols - 1] = .empty
+        }
+        return cropped
+    }
+
+    // MARK: - Resize without Re-wrap (Alternate Screen)
+
+    /// Resize the grid as an absolute-addressed 2D canvas anchored at top-left (0, 0)
+    /// without soft-wrap reflow or top-row trimming. Used for the alternate screen (?1049h)
+    /// so full-width TUI borders never wrap and shift row indices upward.
+    func resizeWithoutReflow(
+        newRows: Int,
+        newCols: Int,
+        cursorRow: Int,
+        cursorCol: Int,
+        cursorPendingWrap: Bool = false
+    ) -> ResizeResult {
+        guard newRows > 0, newCols > 0 else {
+            return ResizeResult(cursorRow: 0, cursorCol: 0, cursorPendingWrap: false, trimmedRows: [])
+        }
+
+        let dimensions = readableDimensions()
+        let readableRowCount = min(rows, dimensions.rows)
+        let copyRows = min(readableRowCount, newRows)
+        let copyCols = min(cols, newCols)
+        let preserveWrap = (newCols == cols)
+
+        var newCells = Array(repeating: Cell.empty, count: newRows * newCols)
+        var newWrapped = Array(repeating: false, count: newRows)
+        var newLineAttributes = Array(repeating: TerminalLineAttribute.singleWidth, count: newRows)
+
+        for r in 0..<copyRows {
+            let sourceRow = materializedRowCells(r)
+            let dstStart = r * newCols
+            for c in 0..<copyCols {
+                var cell = sourceRow[c]
+                if !preserveWrap && cell.isWideWrapSpacer {
+                    cell = Cell(
+                        codepoint: 0x20,
+                        attributes: cell.attributes,
+                        width: 1,
+                        isWideContinuation: false
+                    )
+                }
+                newCells[dstStart + c] = cell
+            }
+            if newCols < cols && copyCols > 0 {
+                let lastCell = newCells[dstStart + copyCols - 1]
+                if lastCell.width == 2 && !lastCell.isWideContinuation {
+                    newCells[dstStart + copyCols - 1] = .empty
+                }
+            }
+            if copyCols > 0 && newCells[dstStart].isWideContinuation {
+                newCells[dstStart] = .empty
+            }
+            newWrapped[r] = preserveWrap ? isWrapped(r) : false
+            newLineAttributes[r] = lineAttribute(at: r)
+        }
+
+        self.rows = newRows
+        self.cols = newCols
+        self.cells = newCells
+        self.emptyRowTemplate = Array(repeating: Cell.empty, count: newCols)
+        self.rowEncodingHintStates = Array(repeating: .dirty, count: newRows)
+        self.rowOrder.removeAll(keepingCapacity: true)
+        self.hasRowPermutation = false
+        self.rowOrderHead = 0
+        self.setWrappedFlags(newWrapped)
+        self.physicalLineAttributes = newLineAttributes
+        self.nonSingleWidthLineCount = newLineAttributes.reduce(into: 0) { count, attribute in
+            if attribute.isDoubleWidth {
+                count += 1
+            }
+        }
+        self.physicalMayContainProtectedCells = stride(from: 0, to: newCells.count, by: newCols).map { start in
+            newCells[start..<(start + newCols)].contains { $0.attributes.decProtected }
+        }
+        self.physicalBlankRows = stride(from: 0, to: newCells.count, by: newCols).map { start in
+            newCells[start..<(start + newCols)].allSatisfy { cell in
+                cell.codepoint == Cell.empty.codepoint &&
+                cell.attributes == .default &&
+                cell.width == Cell.empty.width &&
+                !cell.isWideContinuation
+            }
+        }
+        self.physicalSparsePrefixCounts = Array(repeating: 0, count: newRows)
+        self.scrollTop = 0
+        self.scrollBottom = newRows - 1
+
+        let clampedRow = max(0, min(newRows - 1, cursorRow))
+        let clampedCol = max(0, min(newCols - 1, cursorCol))
+        debugAssertInternalInvariants()
+        return ResizeResult(
+            cursorRow: clampedRow,
+            cursorCol: clampedCol,
+            cursorPendingWrap: cursorPendingWrap && preserveWrap && clampedCol == newCols - 1,
+            trimmedRows: []
+        )
+    }
+
     // MARK: - Resize with Re-wrap
 
     /// Resize the grid with intelligent line re-wrapping.
@@ -818,7 +971,10 @@ final class TerminalGrid {
         cursorRow: Int,
         cursorCol: Int,
         cursorPendingWrap: Bool = false,
-        leadingScrolledPrefix: [Cell] = []
+        leadingScrolledPrefix: [Cell] = [],
+        leadingPrefixFromResizeTrim: Bool = false,
+        savedCursor: (row: Int, col: Int)? = nil,
+        pullScrollbackRows: ((Int) -> [TrimmedRow])? = nil
     ) -> ResizeResult {
         guard newRows > 0, newCols > 0 else {
             return ResizeResult(cursorRow: 0, cursorCol: 0, cursorPendingWrap: false, trimmedRows: [])
@@ -829,7 +985,9 @@ final class TerminalGrid {
                 newRows: newRows,
                 cursorRow: cursorRow,
                 cursorCol: cursorCol,
-                cursorPendingWrap: cursorPendingWrap
+                cursorPendingWrap: cursorPendingWrap,
+                savedCursor: savedCursor,
+                pullScrollbackRows: pullScrollbackRows
             )
         }
 
@@ -838,11 +996,14 @@ final class TerminalGrid {
             cursorRow: cursorRow,
             cursorCol: cursorCol,
             cursorPendingWrap: cursorPendingWrap,
-            leadingScrolledPrefix: leadingScrolledPrefix
+            leadingScrolledPrefix: leadingScrolledPrefix,
+            savedCursor: savedCursor
         )
         let logicalLines = collected.lines
         let cursorLogicalIdx = collected.cursorLineIndex
         let cursorLogicalCol = collected.cursorColumnOffset
+        let savedLogicalIdx = collected.savedCursorLineIndex
+        let savedLogicalCol = collected.savedCursorColumnOffset
         let leadingPrefixCellCount = collected.leadingPrefixCellCount
 
         // 2. Re-wrap logical lines at new column width while preserving wide-character pairs.
@@ -856,6 +1017,8 @@ final class TerminalGrid {
         var newCursorRow = 0
         var newCursorCol = 0
         var newCursorPendingWrap = false
+        var newSavedCursorRow: Int? = savedCursor != nil ? 0 : nil
+        var newSavedCursorCol: Int? = savedCursor != nil ? 0 : nil
 
         for (lineIdx, logicalLine) in logicalLines.enumerated() {
             let wrappedSegments = wrapLogicalLineSegments(logicalLine.cells, cols: newCols)
@@ -938,11 +1101,34 @@ final class TerminalGrid {
                     }
                 }
             }
+
+            if let savedLogicalIdx, let savedLogicalCol, lineIdx == savedLogicalIdx {
+                let lastSegmentIndex = max(gridStartSegmentIndex, wrappedSegments.count - 1)
+                let lastSegmentGridRow = firstSegmentGridRow + (lastSegmentIndex - gridStartSegmentIndex)
+                if savedLogicalCol < logicalLine.cells.count {
+                    var matchedIndex = lastSegmentIndex
+                    for segIdx in gridStartSegmentIndex..<wrappedSegments.count {
+                        let segment = wrappedSegments[segIdx]
+                        if savedLogicalCol < segment.logicalStart + segment.consumedCount {
+                            matchedIndex = segIdx
+                            break
+                        }
+                    }
+                    let matchedSegment = wrappedSegments[matchedIndex]
+                    newSavedCursorRow = firstSegmentGridRow + (matchedIndex - gridStartSegmentIndex)
+                    newSavedCursorCol = min(newCols - 1, max(0, savedLogicalCol - matchedSegment.logicalStart))
+                } else {
+                    let lastSegment = wrappedSegments[lastSegmentIndex]
+                    let extraCols = max(0, savedLogicalCol - lastSegment.logicalStart)
+                    newSavedCursorRow = lastSegmentGridRow
+                    newSavedCursorCol = min(extraCols, newCols - 1)
+                }
+            }
         }
 
         // 4. Trim or pad to newRows
         var totalRows = newCells.count / newCols
-        var trimmedRows: [TrimmedRow] = leadingTrimmedRows
+        var pulledScrollbackRowCount = 0
 
         // When a wider viewport introduced trailing padding rows below the
         // cursor, consume those rows first on shrink before pushing actual
@@ -966,6 +1152,61 @@ final class TerminalGrid {
             totalRows -= 1
         }
 
+        if totalRows < newRows {
+            // Restore rows that were trimmed into scrollback by a preceding shrink
+            // before padding blank rows at the bottom, preserving chronological order:
+            // [earlier scrollback] -> [leadingTrimmedRows] -> [newCells].
+            if leadingPrefixFromResizeTrim && !leadingTrimmedRows.isEmpty {
+                let restoreCount = min(newRows - totalRows, leadingTrimmedRows.count)
+                let sliceStart = leadingTrimmedRows.count - restoreCount
+                let restored = Array(leadingTrimmedRows[sliceStart..<leadingTrimmedRows.count])
+                leadingTrimmedRows.removeLast(restoreCount)
+
+                var prefixCells: [Cell] = []
+                prefixCells.reserveCapacity(restoreCount * newCols)
+                var prefixWrapped: [Bool] = []
+                prefixWrapped.reserveCapacity(restoreCount)
+                for row in restored {
+                    prefixCells.append(contentsOf: Self.normalizePulledRowCells(row.cells, toWidth: newCols))
+                    prefixWrapped.append(row.isWrapped)
+                }
+                newCells.insert(contentsOf: prefixCells, at: 0)
+                newWrapped.insert(contentsOf: prefixWrapped, at: 0)
+                newLineAttributes.insert(contentsOf: repeatElement(.singleWidth, count: restoreCount), at: 0)
+                totalRows += restoreCount
+                newCursorRow += restoreCount
+                if let savedRow = newSavedCursorRow {
+                    newSavedCursorRow = savedRow + restoreCount
+                }
+            }
+
+            if totalRows < newRows && leadingTrimmedRows.isEmpty, let pullScrollbackRows {
+                let pulled = pullScrollbackRows(newRows - totalRows)
+                if !pulled.isEmpty {
+                    pulledScrollbackRowCount = pulled.count
+                    var prefixCells: [Cell] = []
+                    prefixCells.reserveCapacity(pulled.count * newCols)
+                    var prefixWrapped: [Bool] = []
+                    prefixWrapped.reserveCapacity(pulled.count)
+                    for row in pulled {
+                        prefixCells.append(contentsOf: Self.normalizePulledRowCells(row.cells, toWidth: newCols))
+                        prefixWrapped.append(row.isWrapped)
+                    }
+                    newCells.insert(contentsOf: prefixCells, at: 0)
+                    newWrapped.insert(contentsOf: prefixWrapped, at: 0)
+                    newLineAttributes.insert(contentsOf: repeatElement(.singleWidth, count: pulled.count), at: 0)
+                    totalRows += pulled.count
+                    newCursorRow += pulled.count
+                    if let savedRow = newSavedCursorRow {
+                        newSavedCursorRow = savedRow + pulled.count
+                    }
+                }
+            }
+        }
+
+        let leadingTrimmedRowCount = leadingTrimmedRows.count
+        var trimmedRows: [TrimmedRow] = leadingTrimmedRows
+
         if totalRows > newRows {
             // Capture excess rows from the top before discarding
             let excessRows = totalRows - newRows
@@ -978,6 +1219,9 @@ final class TerminalGrid {
             newWrapped.removeFirst(excessRows)
             newLineAttributes.removeFirst(excessRows)
             newCursorRow -= excessRows
+            if let savedRow = newSavedCursorRow {
+                newSavedCursorRow = savedRow - excessRows
+            }
         } else if totalRows < newRows {
             let padRows = newRows - totalRows
             newCells.append(contentsOf:
@@ -1020,12 +1264,18 @@ final class TerminalGrid {
 
         let clampedRow = max(0, min(newRows - 1, newCursorRow))
         let clampedCol = max(0, min(newCols - 1, newCursorCol))
+        let clampedSavedRow = newSavedCursorRow.map { max(0, min(newRows - 1, $0)) }
+        let clampedSavedCol = newSavedCursorCol.map { max(0, min(newCols - 1, $0)) }
         debugAssertInternalInvariants()
         return ResizeResult(
             cursorRow: clampedRow,
             cursorCol: clampedCol,
             cursorPendingWrap: newCursorPendingWrap && clampedCol == newCols - 1,
-            trimmedRows: trimmedRows
+            savedCursorRow: clampedSavedRow,
+            savedCursorCol: clampedSavedCol,
+            trimmedRows: trimmedRows,
+            leadingTrimmedRowCount: leadingTrimmedRowCount,
+            pulledScrollbackRowCount: pulledScrollbackRowCount
         )
     }
 
@@ -1034,12 +1284,16 @@ final class TerminalGrid {
         newRows: Int,
         cursorRow: Int,
         cursorCol: Int,
-        cursorPendingWrap: Bool = false
+        cursorPendingWrap: Bool = false,
+        savedCursor: (row: Int, col: Int)? = nil,
+        pullScrollbackRows: ((Int) -> [TrimmedRow])? = nil
     ) -> ResizeResult {
         let dimensions = readableDimensions()
         let readableRowCount = min(rows, dimensions.rows)
         var newCursorRow = cursorRow
+        var newSavedCursorRow = savedCursor?.row
         var trimmedRows: [TrimmedRow] = []
+        var pulledScrollbackRowCount = 0
         var logicalRows = (0..<readableRowCount).map { row -> [Cell] in
             let rowSnapshot = Array(rowCells(row))
             if rowSnapshot.count == cols {
@@ -1078,18 +1332,39 @@ final class TerminalGrid {
                 wrappedFlags = Array(wrappedFlags[scrollAmount..<rows]) + Array(repeating: false, count: scrollAmount)
                 lineAttributes = Array(lineAttributes[scrollAmount..<rows]) + Array(repeating: .singleWidth, count: scrollAmount)
                 newCursorRow -= scrollAmount
+                if let savedRow = newSavedCursorRow {
+                    newSavedCursorRow = savedRow - scrollAmount
+                }
             }
             // Trim to newRows
             logicalRows = Array(logicalRows.prefix(newRows))
             wrappedFlags = Array(wrappedFlags.prefix(newRows))
             lineAttributes = Array(lineAttributes.prefix(newRows))
         } else if newRows > rows {
-            // Growing: add empty rows at bottom
-            let padRows = newRows - rows
-            logicalRows.append(contentsOf:
-                Array(repeating: Array(repeating: Cell.empty, count: cols), count: padRows))
-            wrappedFlags.append(contentsOf: Array(repeating: false, count: padRows))
-            lineAttributes.append(contentsOf: Array(repeating: .singleWidth, count: padRows))
+            // Growing: restore resize-trimmed scrollback rows first, then pad empty rows at bottom.
+            var remainingPad = newRows - rows
+            if let pullScrollbackRows {
+                let pulled = pullScrollbackRows(remainingPad)
+                if !pulled.isEmpty {
+                    pulledScrollbackRowCount = pulled.count
+                    let normalizedRows = pulled.map { Self.normalizePulledRowCells($0.cells, toWidth: cols) }
+                    let pulledWrapped = pulled.map(\.isWrapped)
+                    logicalRows.insert(contentsOf: normalizedRows, at: 0)
+                    wrappedFlags.insert(contentsOf: pulledWrapped, at: 0)
+                    lineAttributes.insert(contentsOf: repeatElement(.singleWidth, count: pulled.count), at: 0)
+                    newCursorRow += pulled.count
+                    if let savedRow = newSavedCursorRow {
+                        newSavedCursorRow = savedRow + pulled.count
+                    }
+                    remainingPad -= pulled.count
+                }
+            }
+            if remainingPad > 0 {
+                logicalRows.append(contentsOf:
+                    Array(repeating: Array(repeating: Cell.empty, count: cols), count: remainingPad))
+                wrappedFlags.append(contentsOf: Array(repeating: false, count: remainingPad))
+                lineAttributes.append(contentsOf: Array(repeating: .singleWidth, count: remainingPad))
+            }
         }
 
         cells = logicalRows.flatMap { $0 }
@@ -1123,11 +1398,17 @@ final class TerminalGrid {
 
         debugAssertInternalInvariants()
         let clampedCol = cols > 0 ? max(0, min(cols - 1, cursorCol)) : 0
+        let clampedSavedRow = newSavedCursorRow.map { max(0, min(newRows - 1, $0)) }
+        let clampedSavedCol = savedCursor.map { cols > 0 ? max(0, min(cols - 1, $0.col)) : 0 }
         return ResizeResult(
             cursorRow: max(0, min(newRows - 1, newCursorRow)),
             cursorCol: clampedCol,
             cursorPendingWrap: cursorPendingWrap && cols > 0 && clampedCol == cols - 1,
-            trimmedRows: trimmedRows
+            savedCursorRow: clampedSavedRow,
+            savedCursorCol: clampedSavedCol,
+            trimmedRows: trimmedRows,
+            leadingTrimmedRowCount: 0,
+            pulledScrollbackRowCount: pulledScrollbackRowCount
         )
     }
 
@@ -1153,8 +1434,16 @@ final class TerminalGrid {
         cursorRow: Int,
         cursorCol: Int,
         cursorPendingWrap: Bool,
-        leadingScrolledPrefix: [Cell]
-    ) -> (lines: [ReconstructedLogicalLine], cursorLineIndex: Int, cursorColumnOffset: Int, leadingPrefixCellCount: Int) {
+        leadingScrolledPrefix: [Cell],
+        savedCursor: (row: Int, col: Int)? = nil
+    ) -> (
+        lines: [ReconstructedLogicalLine],
+        cursorLineIndex: Int,
+        cursorColumnOffset: Int,
+        savedCursorLineIndex: Int?,
+        savedCursorColumnOffset: Int?,
+        leadingPrefixCellCount: Int
+    ) {
         let dimensions = readableDimensions()
         let rowCount = min(rows, dimensions.rows)
         guard rowCount > 0, cols > 0 else {
@@ -1162,17 +1451,24 @@ final class TerminalGrid {
                 [ReconstructedLogicalLine(cells: [], hadWrittenContent: false, startsSoftWrapped: false)],
                 0,
                 0,
+                savedCursor != nil ? 0 : nil,
+                savedCursor != nil ? 0 : nil,
                 0
             )
         }
 
         let safeCursorRow = max(0, min(rowCount - 1, cursorRow))
         let safeCursorCol = max(0, min(cols - 1, cursorCol))
+        let safeSavedCursor: (row: Int, col: Int)? = savedCursor.map {
+            (max(0, min(rowCount - 1, $0.row)), max(0, min(cols - 1, $0.col)))
+        }
         let cleanLeadingPrefix = leadingScrolledPrefix.filter { !$0.isWideWrapSpacer }
 
         var logicalLines: [ReconstructedLogicalLine] = []
         var cursorLineIndex = 0
         var cursorColumnOffset = safeCursorCol
+        var savedCursorLineIndex: Int? = safeSavedCursor != nil ? 0 : nil
+        var savedCursorColumnOffset: Int? = safeSavedCursor?.col
 
         var startRow = 0
         while startRow < rowCount {
@@ -1207,6 +1503,10 @@ final class TerminalGrid {
                             : min(safeCursorCol, effectiveCount)
                         cursorColumnOffset = rowStartOffset + colInRow
                     }
+                    if let sc = safeSavedCursor, r == sc.row {
+                        savedCursorLineIndex = logicalLines.count
+                        savedCursorColumnOffset = rowStartOffset + min(sc.col, effectiveCount)
+                    }
                     lineCells.append(contentsOf: fullRow.prefix(effectiveCount))
                 } else {
                     var effectiveEnd = Self.trimmedContentEnd(of: fullRow)
@@ -1219,6 +1519,10 @@ final class TerminalGrid {
                         if effectiveEnd > 0 || r > startRow || hasLeadingPrefix {
                             effectiveEnd = max(effectiveEnd, min(colInRow, fullRow.count))
                         }
+                    }
+                    if let sc = safeSavedCursor, r == sc.row {
+                        savedCursorLineIndex = logicalLines.count
+                        savedCursorColumnOffset = rowStartOffset + sc.col
                     }
                     lineCells.append(contentsOf: fullRow.prefix(effectiveEnd))
                 }
@@ -1240,7 +1544,14 @@ final class TerminalGrid {
             startRow = endRow + 1
         }
 
-        return (logicalLines, cursorLineIndex, cursorColumnOffset, cleanLeadingPrefix.count)
+        return (
+            logicalLines,
+            cursorLineIndex,
+            cursorColumnOffset,
+            savedCursorLineIndex,
+            savedCursorColumnOffset,
+            cleanLeadingPrefix.count
+        )
     }
 
     /// Wrap a logical line of cells into rows of the given width without splitting double-width characters.

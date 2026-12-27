@@ -132,6 +132,11 @@ final class SplitTerminalContainerView: NSView {
 
     override var mouseDownCanMoveWindow: Bool { false }
 
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        layoutGrid()
+    }
+
     override func layout() {
         super.layout()
         layoutGrid()
@@ -212,11 +217,14 @@ final class SplitTerminalContainerView: NSView {
         addSubview(overlay)
         splitRenderView = overlay
 
-        // Phase 2: Create scroll views WITHOUT assigning controllers.
-        // This avoids premature terminal resizes with incorrect (full-window) bounds.
+        // Phase 2: Create scroll views WITHOUT assigning controllers or autoresizing masks.
+        // SplitTerminalContainerView owns exact divided pane frames in resizeSubviews/layout;
+        // letting AppKit autoresizing apply the full container delta to each pane before
+        // layoutGrid() runs would transiently shrink panes and trigger destructive resize
+        // round-trips (e.g., cols -> cols - 1 -> cols).
         for _ in controllers {
             let scrollView = TerminalScrollView(frame: bounds, renderer: renderer)
-            scrollView.autoresizingMask = [.width, .height]
+            scrollView.autoresizingMask = []
             addSubview(scrollView)
             scrollViews.append(scrollView)
         }
@@ -294,6 +302,9 @@ final class SplitTerminalContainerView: NSView {
     }
 
     private func layoutGrid() {
+        if let splitRenderView, splitRenderView.frame != bounds {
+            splitRenderView.frame = bounds
+        }
         guard !scrollViews.isEmpty else { return }
         let gap = Layout.gap
         let (cols, rows) = TerminalManager.gridLayout(for: scrollViews.count)
@@ -308,16 +319,18 @@ final class SplitTerminalContainerView: NSView {
             let row = index / cols
             // Flip y so row 0 is at the top and remainder cells land at bottom-right.
             let flippedRow = rows - 1 - row
-            scrollView.frame = NSRect(
+            let targetFrame = NSRect(
                 x: CGFloat(col) * (cellWidth + gap),
                 y: CGFloat(flippedRow) * (cellHeight + gap),
                 width: cellWidth,
                 height: cellHeight
             )
+            if scrollView.frame != targetFrame {
+                scrollView.frame = targetFrame
+            }
             scrollView.refreshViewportLayoutAndTerminalSize()
         }
 
-        splitRenderView?.frame = bounds
         syncRenderCells()
         layoutAIRoomWaitingButtons()
     }

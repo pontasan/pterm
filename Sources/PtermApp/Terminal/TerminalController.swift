@@ -275,6 +275,27 @@ final class TerminalController {
     private var isBatchingParserScrollOut = false
     private var pendingParserScrollOutRows: [ScrollbackBuffer.BufferedRow] = []
     private var pendingParserScrollOffsetDelta = 0
+    /// Number of trailing rows currently in `scrollback` that were trimmed from the
+    /// live primary viewport by resize operations (as opposed to normal output scrolling).
+    /// Enables lossless shrink->grow restoration without pulling pre-existing history
+    /// onto an inline TUI viewport.
+    private var resizeTrimmedScrollbackRowCount = 0
+
+    /// Short-lived pre-resize checkpoint held ONLY while a coalesced PTY resize is pending
+    /// (<= 50ms) and no PTY output has mutated the display. If a transient resize round-trip
+    /// returns to the exact `appliedPTYSize` before the PTY is notified, rolling back to this
+    /// checkpoint keeps the grid 100% consistent with child TUIs (Claude Code / Codex) that
+    /// ignore same-size SIGWINCH.
+    private struct CoalescedResizeCheckpoint {
+        let baselineRows: Int
+        let baselineCols: Int
+        let modelSnapshot: TerminalModel.CoalescedResizeSnapshot
+        let initialResizeTrimmedScrollbackRowCount: Int
+        var windowAddedScrollbackRowCount: Int
+        var didExtractBoundaryLine: Bool
+        var savedOriginalBoundaryRows: [TerminalGrid.TrimmedRow]
+    }
+    private var coalescedResizeCheckpoint: CoalescedResizeCheckpoint?
     private var pendingGroundBytes: [UInt8] = []
     private var pendingKittyGraphicsBytes: [UInt8] = []
     private var pendingKittyGraphicsSearchStart = 0
@@ -553,6 +574,7 @@ final class TerminalController {
             if self.model.isAlternateScreen {
                 return
             }
+            self.resizeTrimmedScrollbackRowCount = 0
             self.recordSemanticScrolledRow(row)
             if self.isBatchingParserScrollOut {
                 self.pendingParserScrollOutRows.append(row)
@@ -573,6 +595,10 @@ final class TerminalController {
             guard let self = self else { return }
             self.recordSemanticScrolledRow(row)
             self.scrollback.appendRow(row)
+        }
+
+        model.onPrimaryScreenClear = { [weak self] in
+            self?.resizeTrimmedScrollbackRowCount = 0
         }
     }
 
@@ -664,6 +690,7 @@ final class TerminalController {
         cancelPendingScrollbackCompaction()
         lock.withWriteLock {
             isShuttingDown = true
+            coalescedResizeCheckpoint = nil
             scrollback.flushPendingRows()
             releaseScratchStorageNow()
         }
@@ -675,6 +702,7 @@ final class TerminalController {
         hookManager?.deactivateTerminal(id: id)
         lock.withWriteLock {
             isShuttingDown = true
+            coalescedResizeCheckpoint = nil
             scrollback.flushPendingRows()
             releaseScratchStorageNow()
         }
@@ -705,6 +733,8 @@ final class TerminalController {
         cancelPendingScrollbackCompaction()
         lock.withWriteLock {
             scrollback.clear()
+            resizeTrimmedScrollbackRowCount = 0
+            coalescedResizeCheckpoint = nil
             scrollOffset = 0
         }
         reconcileInlineImageReachability()
@@ -1186,11 +1216,17 @@ final class TerminalController {
                 } else {
                     discardPendingParserScrollOutBatch()
                     scrollback.clear()
+                    resizeTrimmedScrollbackRowCount = 0
+                    coalescedResizeCheckpoint = nil
                     scrollOffset = 0
                     parserRequestedScrollbackClear = false
                     clearedScrollback = true
                     didMutateDisplay = true
                 }
+            }
+
+            if didMutateDisplay {
+                coalescedResizeCheckpoint = nil
             }
 
             flushPendingParserScrollOutBatch()
@@ -1662,6 +1698,9 @@ final class TerminalController {
     // MARK: - Resize
 
     func resize(rows: Int, cols: Int) {
+        let appliedBeforeResize = ptyResizeLock.withLock { appliedPTYSize }
+        var rolledBackToBaseline = false
+
         let (oldRows, oldCols) = lock.withWriteLock { () -> (Int, Int) in
             let oldRows = model.rows
             let oldCols = model.cols
@@ -1672,6 +1711,66 @@ final class TerminalController {
                 // resize operates on a stable history boundary instead of mixing
                 // transient recent rows with newly trimmed rows from the resize.
                 scrollback.flushPendingRows()
+
+                // If a coalesced transient resize round-trip returns to the exact PTY size
+                // before the child was notified and before any PTY output arrived, restore
+                // the pre-coalesce grid atomically so TUIs ignoring same-size SIGWINCH never
+                // suffer cropped rows/columns or row-index drift.
+                if let checkpoint = coalescedResizeCheckpoint,
+                   checkpoint.baselineRows == rows,
+                   checkpoint.baselineCols == cols,
+                   appliedBeforeResize?.rows == rows,
+                   appliedBeforeResize?.cols == cols {
+                    if checkpoint.windowAddedScrollbackRowCount > 0 {
+                        _ = scrollback.popLastRows(count: checkpoint.windowAddedScrollbackRowCount)
+                    }
+                    if oldCols != cols {
+                        _ = scrollback.reflow(oldCols: oldCols, newCols: cols)
+                    }
+                    if !checkpoint.savedOriginalBoundaryRows.isEmpty {
+                        for row in checkpoint.savedOriginalBoundaryRows {
+                            scrollback.appendRow(
+                                ScrollbackBuffer.BufferedRow(
+                                    cells: row.cells,
+                                    cellCount: row.cells.count,
+                                    isWrapped: row.isWrapped,
+                                    encodingHint: .unknown
+                                )
+                            )
+                        }
+                        scrollback.flushPendingRows()
+                    }
+                    model.restoreCoalescedResizeSnapshot(checkpoint.modelSnapshot)
+                    resizeTrimmedScrollbackRowCount = min(
+                        checkpoint.initialResizeTrimmedScrollbackRowCount,
+                        scrollback.rowCount
+                    )
+                    coalescedResizeCheckpoint = nil
+                    if appScrollSelectionTracker != nil {
+                        dropAppScrollSelectionLocked()
+                    }
+                    scrollOffset = 0
+                    rolledBackToBaseline = true
+                    return (oldRows, oldCols)
+                }
+
+                // Open a short-lived pre-coalesce checkpoint when stepping away from the
+                // currently applied PTY geometry.
+                if coalescedResizeCheckpoint == nil,
+                   let applied = appliedBeforeResize,
+                   applied.rows == oldRows,
+                   applied.cols == oldCols {
+                    coalescedResizeCheckpoint = CoalescedResizeCheckpoint(
+                        baselineRows: oldRows,
+                        baselineCols: oldCols,
+                        modelSnapshot: model.captureCoalescedResizeSnapshot(),
+                        initialResizeTrimmedScrollbackRowCount: resizeTrimmedScrollbackRowCount,
+                        windowAddedScrollbackRowCount: 0,
+                        didExtractBoundaryLine: false,
+                        savedOriginalBoundaryRows: []
+                    )
+                }
+
                 // Re-wrap scrollback content when column width changes so that
                 // previously soft-wrapped lines are joined and re-wrapped at the
                 // new width instead of being displayed at the old width.
@@ -1679,17 +1778,91 @@ final class TerminalController {
                 // continuation of scrollback's last row, extract that trailing
                 // logical line from scrollback so it reflows seamlessly with the grid.
                 var leadingScrolledPrefix: [Cell] = []
+                var leadingPrefixFromResizeTrim = false
+                var leadingPrefixFromWindowAdded = false
                 if cols != oldCols {
                     let joinsAcrossBoundary = model.primaryGridStartsSoftWrapped && scrollback.rowCount > 0
-                    if let extracted = scrollback.reflow(
+                    if joinsAcrossBoundary,
+                       var checkpoint = coalescedResizeCheckpoint,
+                       !checkpoint.didExtractBoundaryLine,
+                       oldCols == checkpoint.baselineCols,
+                       checkpoint.windowAddedScrollbackRowCount == 0 {
+                        checkpoint.savedOriginalBoundaryRows = scrollback.trailingLogicalLineRows()
+                        checkpoint.didExtractBoundaryLine = true
+                        coalescedResizeCheckpoint = checkpoint
+                    }
+                    let trackedWindowInput = coalescedResizeCheckpoint?.windowAddedScrollbackRowCount ?? 0
+                    let resizeTrimmedBeforeReflow = resizeTrimmedScrollbackRowCount
+                    let reflowResult = scrollback.reflow(
                         oldCols: oldCols,
                         newCols: cols,
-                        extractingTrailingLogicalLine: joinsAcrossBoundary
-                    ) {
+                        extractingTrailingLogicalLine: joinsAcrossBoundary,
+                        trackedTrailingRowCount: resizeTrimmedBeforeReflow
+                    )
+                    resizeTrimmedScrollbackRowCount = reflowResult.trackedTrailingOutputRowCount
+                    if var checkpoint = coalescedResizeCheckpoint {
+                        // Track how many trailing rows added during this coalescing window
+                        // survived the reflow. When trackedWindowInput matches resizeTrimmedBeforeReflow
+                        // exactly (and no pre-window boundary rows diverged), reuse reflowResult directly;
+                        // otherwise invalidate the checkpoint conservatively so rollback can never duplicate
+                        // or lose scrollback rows.
+                        if trackedWindowInput == 0 {
+                            checkpoint.windowAddedScrollbackRowCount = 0
+                            leadingPrefixFromWindowAdded = checkpoint.didExtractBoundaryLine && joinsAcrossBoundary
+                        } else if trackedWindowInput == resizeTrimmedBeforeReflow &&
+                                  checkpoint.initialResizeTrimmedScrollbackRowCount == 0 {
+                            checkpoint.windowAddedScrollbackRowCount = reflowResult.trackedTrailingOutputRowCount
+                            leadingPrefixFromWindowAdded = reflowResult.extractedTrailingFromTrackedSuffix
+                        } else {
+                            coalescedResizeCheckpoint = nil
+                        }
+                        if coalescedResizeCheckpoint != nil {
+                            coalescedResizeCheckpoint = checkpoint
+                        }
+                    }
+                    if let extracted = reflowResult.extractedTrailingCells {
                         leadingScrolledPrefix = extracted
+                        leadingPrefixFromResizeTrim = reflowResult.extractedTrailingFromTrackedSuffix
                     }
                 }
-                model.resize(newRows: rows, newCols: cols, leadingScrolledPrefix: leadingScrolledPrefix)
+                let accounting = model.resize(
+                    newRows: rows,
+                    newCols: cols,
+                    leadingScrolledPrefix: leadingScrolledPrefix,
+                    leadingPrefixFromResizeTrim: leadingPrefixFromResizeTrim,
+                    pullScrollbackRows: { [self] requestedCount in
+                        let maxPull = min(requestedCount, self.resizeTrimmedScrollbackRowCount)
+                        guard maxPull > 0 else { return [] }
+                        let popped = self.scrollback.popLastRows(count: maxPull)
+                        self.resizeTrimmedScrollbackRowCount = max(0, self.resizeTrimmedScrollbackRowCount - popped.count)
+                        if var checkpoint = self.coalescedResizeCheckpoint {
+                            if popped.count <= checkpoint.windowAddedScrollbackRowCount {
+                                checkpoint.windowAddedScrollbackRowCount -= popped.count
+                                self.coalescedResizeCheckpoint = checkpoint
+                            } else {
+                                self.coalescedResizeCheckpoint = nil
+                            }
+                        }
+                        return popped
+                    }
+                )
+                if leadingPrefixFromResizeTrim {
+                    resizeTrimmedScrollbackRowCount += accounting.leadingTrimmedRowCount
+                }
+                resizeTrimmedScrollbackRowCount += accounting.viewportTrimmedRowCount
+                resizeTrimmedScrollbackRowCount = min(resizeTrimmedScrollbackRowCount, scrollback.rowCount)
+                if var checkpoint = coalescedResizeCheckpoint {
+                    if leadingPrefixFromWindowAdded {
+                        checkpoint.windowAddedScrollbackRowCount += accounting.leadingTrimmedRowCount
+                    }
+                    checkpoint.windowAddedScrollbackRowCount += accounting.viewportTrimmedRowCount
+                    if checkpoint.windowAddedScrollbackRowCount > scrollback.rowCount {
+                        // Scrollback capacity evicted window rows; cannot roll back losslessly.
+                        coalescedResizeCheckpoint = nil
+                    } else {
+                        coalescedResizeCheckpoint = checkpoint
+                    }
+                }
                 // Reflow changes what every tracked row means.
                 if appScrollSelectionTracker != nil {
                     dropAppScrollSelectionLocked()
@@ -1704,13 +1877,20 @@ final class TerminalController {
         if rows != oldRows || cols != oldCols {
             hookManager?.notifyResize(terminalID: id)
             hookManager?.updateGridDimensions(terminalID: id, rows: rows, cols: cols)
-            scheduleCoalescedPTYResize(rows: rows, cols: cols)
+            if rolledBackToBaseline {
+                cancelPendingPTYResize(clearForceNotify: true)
+            } else {
+                scheduleCoalescedPTYResize(rows: rows, cols: cols)
+            }
             scheduleMainCallbacks(needsDisplay: true, stateChange: true)
         }
     }
 
     func notifyCurrentSizeChanged() {
         cancelPendingPTYResize(clearForceNotify: true)
+        lock.withWriteLock {
+            coalescedResizeCheckpoint = nil
+        }
         let currentSize = lock.withReadLock {
             (rows: model.rows, cols: model.cols)
         }
@@ -3382,6 +3562,9 @@ final class TerminalController {
                 if self.pendingPTYResizeWorkItem === workItem {
                     self.pendingPTYResizeWorkItem = nil
                 }
+            }
+            self.lock.withWriteLock {
+                self.coalescedResizeCheckpoint = nil
             }
         }
         guard let workItem else { return }

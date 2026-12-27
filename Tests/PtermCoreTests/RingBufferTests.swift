@@ -763,4 +763,82 @@ final class RingBufferTests: XCTestCase {
         XCTAssertEqual(ring_buffer_evicted_rows(rb), previousEvicted + liveRows,
                        "clearing discards live rows, so they count as evicted")
     }
+
+    func testPopLastRowRemovesNewestRowsAcrossWrapAndZeroesStorageWithoutIncrementingEvicted() throws {
+        // Heap-backed ring buffer with wraparound across data_capacity boundary
+        let rb = ring_buffer_create_sized(12, 12)
+        XCTAssertNotNil(rb)
+        defer { ring_buffer_destroy(rb) }
+
+        XCTAssertFalse(ring_buffer_pop_last_row(rb), "popping an empty ring buffer returns false")
+
+        let rowsToWrite: [[UInt8]] = [
+            [1, 1, 1, 1, 1], // offset 0..5
+            [2, 2, 2, 2, 2], // offset 5..10
+            [3, 3, 3, 3, 3], // evicts row 0; wraps offset 10..12 + 0..3
+        ]
+        for (idx, row) in rowsToWrite.enumerated() {
+            row.withUnsafeBufferPointer { ptr in
+                XCTAssertGreaterThanOrEqual(
+                    ring_buffer_append_row(rb, ptr.baseAddress, UInt32(ptr.count), idx == 2),
+                    0
+                )
+            }
+        }
+
+        let evictedBeforePop = ring_buffer_evicted_rows(rb)
+        XCTAssertEqual(ring_buffer_row_count(rb), 2)
+        XCTAssertEqual(readRow(rb, 0)?.bytes, [2, 2, 2, 2, 2])
+        XCTAssertEqual(readRow(rb, 1)?.bytes, [3, 3, 3, 3, 3])
+        XCTAssertEqual(readRow(rb, 1)?.continuation, true)
+
+        // Pop the wrapped newest row
+        XCTAssertTrue(ring_buffer_pop_last_row(rb))
+        XCTAssertEqual(ring_buffer_row_count(rb), 1)
+        XCTAssertEqual(ring_buffer_bytes_used(rb), 5)
+        XCTAssertEqual(ring_buffer_evicted_rows(rb), evictedBeforePop, "pop must not increment evicted_rows")
+        XCTAssertEqual(readRow(rb, 0)?.bytes, [2, 2, 2, 2, 2])
+        XCTAssertNil(readRow(rb, 1))
+        // Popped bytes across the wrap boundary must be zeroed
+        XCTAssertEqual(rb!.pointee.data[10], 0)
+        XCTAssertEqual(rb!.pointee.data[11], 0)
+        XCTAssertEqual(rb!.pointee.data[0], 0)
+        XCTAssertEqual(rb!.pointee.data[1], 0)
+        XCTAssertEqual(rb!.pointee.data[2], 0)
+
+        // Appending after pop reuses the rewound tail cleanly
+        let row4: [UInt8] = [4, 4, 4, 4]
+        row4.withUnsafeBufferPointer { ptr in
+            XCTAssertGreaterThanOrEqual(ring_buffer_append_row(rb, ptr.baseAddress, UInt32(ptr.count), false), 0)
+        }
+        XCTAssertEqual(ring_buffer_row_count(rb), 2)
+        XCTAssertEqual(readRow(rb, 0)?.bytes, [2, 2, 2, 2, 2])
+        XCTAssertEqual(readRow(rb, 1)?.bytes, [4, 4, 4, 4])
+
+        XCTAssertTrue(ring_buffer_pop_last_row(rb))
+        XCTAssertTrue(ring_buffer_pop_last_row(rb))
+        XCTAssertFalse(ring_buffer_pop_last_row(rb))
+        XCTAssertEqual(ring_buffer_row_count(rb), 0)
+        XCTAssertEqual(ring_buffer_bytes_used(rb), 0)
+
+        // Verify mmap-backed pop syncs header cleanly
+        let tmpPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ring_pop_\(UUID().uuidString).sb").path
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+        let mmapRB = ring_buffer_create_mmap_sized(tmpPath, 4096, 4096)
+        XCTAssertNotNil(mmapRB)
+        let sampleA: [UInt8] = [10, 20, 30]
+        let sampleB: [UInt8] = [40, 50, 60]
+        sampleA.withUnsafeBufferPointer { _ = ring_buffer_append_row(mmapRB, $0.baseAddress, 3, false) }
+        sampleB.withUnsafeBufferPointer { _ = ring_buffer_append_row(mmapRB, $0.baseAddress, 3, true) }
+        XCTAssertTrue(ring_buffer_pop_last_row(mmapRB))
+        XCTAssertEqual(ring_buffer_row_count(mmapRB), 1)
+        ring_buffer_destroy(mmapRB)
+
+        let reopened = ring_buffer_create_mmap_sized(tmpPath, 4096, 4096)
+        XCTAssertNotNil(reopened)
+        defer { ring_buffer_destroy_and_unlink(reopened) }
+        XCTAssertEqual(ring_buffer_row_count(reopened), 1)
+        XCTAssertEqual(readRow(reopened, 0)?.bytes, sampleA)
+    }
 }

@@ -524,6 +524,73 @@ final class ScrollbackBuffer {
 
     // MARK: - Reflow
 
+    struct ReflowResult {
+        let extractedTrailingCells: [Cell]?
+        let extractedTrailingFromTrackedSuffix: Bool
+        let trackedTrailingOutputRowCount: Int
+    }
+
+    /// Return the rows forming the trailing soft-wrapped logical line in chronological order
+    /// without mutating scrollback. Used to preserve boundary integrity across atomic
+    /// coalesced-resize rollbacks.
+    func trailingLogicalLineRows() -> [TerminalGrid.TrimmedRow] {
+        let total = rowCount
+        guard total > 0 else { return [] }
+        var startIdx = total - 1
+        while startIdx > 0 && isRowWrapped(at: startIdx) {
+            startIdx -= 1
+        }
+        var result: [TerminalGrid.TrimmedRow] = []
+        result.reserveCapacity(total - startIdx)
+        var cellBuf: [Cell] = []
+        for idx in startIdx..<total {
+            cellBuf.removeAll(keepingCapacity: true)
+            if getRow(at: idx, into: &cellBuf) {
+                result.append(TerminalGrid.TrimmedRow(cells: cellBuf, isWrapped: isRowWrapped(at: idx)))
+            }
+        }
+        return result
+    }
+
+    /// Pop up to `count` most-recent rows from the tail of scrollback and return
+    /// them in chronological (top-to-bottom) order.
+    func popLastRows(count: Int) -> [TerminalGrid.TrimmedRow] {
+        guard count > 0 else { return [] }
+        let available = rowCount
+        let toPop = min(count, available)
+        guard toPop > 0 else { return [] }
+
+        var poppedReversed: [TerminalGrid.TrimmedRow] = []
+        poppedReversed.reserveCapacity(toPop)
+
+        var remaining = toPop
+        while remaining > 0, let recent = recentRows.popLast() {
+            let byteCount = Self.serializedByteCount(forRow: recent)
+            recentSerializedBytesUsed = max(0, recentSerializedBytesUsed - byteCount)
+            poppedReversed.append(TerminalGrid.TrimmedRow(cells: recent.cells, isWrapped: recent.isWrapped))
+            remaining -= 1
+        }
+
+        if remaining > 0, let rb = ringBuffer {
+            var cellBuf: [Cell] = []
+            while remaining > 0 {
+                let lastIndex = archivedRowCount - 1
+                guard lastIndex >= 0 else { break }
+                let wrapped = isRowWrapped(at: lastIndex)
+                cellBuf.removeAll(keepingCapacity: true)
+                let decoded = getRow(at: lastIndex, into: &cellBuf)
+                guard ring_buffer_pop_last_row(rb) else { break }
+                if decoded {
+                    poppedReversed.append(TerminalGrid.TrimmedRow(cells: cellBuf, isWrapped: wrapped))
+                }
+                remaining -= 1
+            }
+        }
+
+        poppedReversed.reverse()
+        return poppedReversed
+    }
+
     /// Re-wrap all scrollback rows at a new column width.
     ///
     /// Reconstructs logical lines by joining soft-wrapped rows,
@@ -537,9 +604,38 @@ final class ScrollbackBuffer {
         newCols: Int,
         extractingTrailingLogicalLine: Bool = false
     ) -> [Cell]? {
-        guard oldCols != newCols, newCols > 0 else { return nil }
+        reflow(
+            oldCols: oldCols,
+            newCols: newCols,
+            extractingTrailingLogicalLine: extractingTrailingLogicalLine,
+            trackedTrailingRowCount: 0
+        ).extractedTrailingCells
+    }
+
+    /// Re-wrap all scrollback rows at `newCols` while tracking how many output rows
+    /// correspond to the trailing `trackedTrailingRowCount` resize-trimmed rows.
+    func reflow(
+        oldCols: Int,
+        newCols: Int,
+        extractingTrailingLogicalLine: Bool,
+        trackedTrailingRowCount: Int
+    ) -> ReflowResult {
+        let clampedTrackedInput = min(max(0, trackedTrailingRowCount), rowCount)
+        guard oldCols != newCols, newCols > 0 else {
+            return ReflowResult(
+                extractedTrailingCells: nil,
+                extractedTrailingFromTrackedSuffix: false,
+                trackedTrailingOutputRowCount: clampedTrackedInput
+            )
+        }
         let totalRows = rowCount
-        guard totalRows > 0 else { return nil }
+        guard totalRows > 0 else {
+            return ReflowResult(
+                extractedTrailingCells: nil,
+                extractedTrailingFromTrackedSuffix: false,
+                trackedTrailingOutputRowCount: 0
+            )
+        }
 
         // 1. Flush pending rows so everything is in the ring buffer
         flushPendingRows()
@@ -554,12 +650,15 @@ final class ScrollbackBuffer {
             allRows.append((cells: cellBuf, isWrapped: isRowWrapped(at: i)))
         }
 
+        let trackedStartRowIndex = allRows.count - min(clampedTrackedInput, allRows.count)
+
         // 3. Reconstruct logical lines by joining soft-wrapped rows without dropping
         //    real spaces on intermediate rows and without injecting phantom spaces at
         //    wide-character wrap spacers.
         struct ScrollbackLogicalLine {
             var cells: [Cell]
             let startsSoftWrapped: Bool
+            let isFromTrackedSuffix: Bool
         }
         var logicalLines: [ScrollbackLogicalLine] = []
         var startIdx = 0
@@ -570,6 +669,7 @@ final class ScrollbackBuffer {
             }
 
             let startsSoftWrapped = startIdx == 0 && allRows[0].isWrapped
+            let isFromTrackedSuffix = clampedTrackedInput > 0 && startIdx >= trackedStartRowIndex
             var lineCells: [Cell] = []
             if endIdx > startIdx {
                 lineCells.reserveCapacity((endIdx - startIdx + 1) * max(oldCols, 1))
@@ -596,19 +696,35 @@ final class ScrollbackBuffer {
                 }
             }
 
-            logicalLines.append(ScrollbackLogicalLine(cells: lineCells, startsSoftWrapped: startsSoftWrapped))
+            logicalLines.append(
+                ScrollbackLogicalLine(
+                    cells: lineCells,
+                    startsSoftWrapped: startsSoftWrapped,
+                    isFromTrackedSuffix: isFromTrackedSuffix
+                )
+            )
             startIdx = endIdx + 1
         }
 
         let extractedTrailingCells: [Cell]?
+        let extractedTrailingFromTrackedSuffix: Bool
         if extractingTrailingLogicalLine, !logicalLines.isEmpty {
-            extractedTrailingCells = logicalLines.removeLast().cells
+            let extracted = logicalLines.removeLast()
+            extractedTrailingCells = extracted.cells
+            extractedTrailingFromTrackedSuffix = extracted.isFromTrackedSuffix
         } else {
             extractedTrailingCells = nil
+            extractedTrailingFromTrackedSuffix = false
         }
 
         // 4. Clear the buffer
-        guard let rb = ringBuffer else { return extractedTrailingCells }
+        guard let rb = ringBuffer else {
+            return ReflowResult(
+                extractedTrailingCells: extractedTrailingCells,
+                extractedTrailingFromTrackedSuffix: extractedTrailingFromTrackedSuffix,
+                trackedTrailingOutputRowCount: 0
+            )
+        }
         ring_buffer_clear(rb)
         recentRows.removeAll(keepingCapacity: true)
         recentSerializedBytesUsed = 0
@@ -616,8 +732,12 @@ final class ScrollbackBuffer {
         // 5. Re-wrap each logical line at newCols and append
         var newRows: [BufferedRow] = []
         newRows.reserveCapacity(totalRows)
+        var trackedOutputCount = 0
         for logicalLine in logicalLines {
             let wrapped = wrapLogicalLine(logicalLine.cells, cols: newCols)
+            if logicalLine.isFromTrackedSuffix {
+                trackedOutputCount += wrapped.count
+            }
             for (rowInLine, rowCells) in wrapped.enumerated() {
                 let isWrapped = rowInLine == 0 ? logicalLine.startsSoftWrapped : true
                 newRows.append(BufferedRow(
@@ -633,7 +753,11 @@ final class ScrollbackBuffer {
             appendRows(newRows)
             flushPendingRows()
         }
-        return extractedTrailingCells
+        return ReflowResult(
+            extractedTrailingCells: extractedTrailingCells,
+            extractedTrailingFromTrackedSuffix: extractedTrailingFromTrackedSuffix,
+            trackedTrailingOutputRowCount: min(trackedOutputCount, rowCount)
+        )
     }
 
     /// Split a logical line into rows at a given column width without splitting double-width characters.

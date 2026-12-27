@@ -142,6 +142,8 @@ final class TerminalModel {
     /// Callback when primary-screen rows are trimmed off the top during a resize
     /// (invoked even while alternate screen is currently active).
     var onPrimaryResizeScrollOut: ((ScrollbackBuffer.BufferedRow) -> Void)?
+    /// Callback when the primary screen is explicitly cleared (ED 2, ED 0 from home, or reset).
+    var onPrimaryScreenClear: (() -> Void)?
 
     /// Callback when title changes
     var onTitleChange: ((String) -> Void)?
@@ -1925,12 +1927,10 @@ final class TerminalModel {
         if effectiveIntermediates.isEmpty {
             switch finalByte {
             case 0x41: // CUU
-                cursor.row = max(grid.scrollTop, cursor.row - normalizedParsedCountParameter(params, index: 0))
-                cursor.pendingWrap = false
+                moveCursorUpClamped(by: normalizedParsedCountParameter(params, index: 0))
                 return true
             case 0x42: // CUD
-                cursor.row = min(grid.scrollBottom, cursor.row + normalizedParsedCountParameter(params, index: 0))
-                cursor.pendingWrap = false
+                moveCursorDownClamped(by: normalizedParsedCountParameter(params, index: 0))
                 return true
             case 0x43: // CUF
                 cursor.col = clampColumn(cursor.col + normalizedParsedCountParameter(params, index: 0), for: cursor.row)
@@ -1941,9 +1941,8 @@ final class TerminalModel {
                 cursor.pendingWrap = false
                 return true
             case 0x45: // CNL
-                cursor.row = min(grid.scrollBottom, cursor.row + normalizedParsedCountParameter(params, index: 0))
+                moveCursorDownClamped(by: normalizedParsedCountParameter(params, index: 0))
                 cursor.col = 0
-                cursor.pendingWrap = false
                 return true
             case 0x47, 0x60: // CHA/HPA
                 cursor.col = clampColumn(parsedParam(params, index: 0, default: 1) - 1, for: cursor.row)
@@ -2891,14 +2890,10 @@ final class TerminalModel {
 
         switch finalByte {
         case 0x41: // CUU - Cursor Up
-            let n = normalizedCountParameter(parser, index: 0)
-            cursor.row = max(grid.scrollTop, cursor.row - Int(n))
-            cursor.pendingWrap = false
+            moveCursorUpClamped(by: Int(normalizedCountParameter(parser, index: 0)))
 
         case 0x42: // CUD - Cursor Down
-            let n = normalizedCountParameter(parser, index: 0)
-            cursor.row = min(grid.scrollBottom, cursor.row + Int(n))
-            cursor.pendingWrap = false
+            moveCursorDownClamped(by: Int(normalizedCountParameter(parser, index: 0)))
 
         case 0x43: // CUF - Cursor Forward
             let n = normalizedCountParameter(parser, index: 0)
@@ -2911,16 +2906,12 @@ final class TerminalModel {
             cursor.pendingWrap = false
 
         case 0x45: // CNL - Cursor Next Line
-            let n = normalizedCountParameter(parser, index: 0)
-            cursor.row = min(grid.scrollBottom, cursor.row + Int(n))
+            moveCursorDownClamped(by: Int(normalizedCountParameter(parser, index: 0)))
             cursor.col = 0
-            cursor.pendingWrap = false
 
         case 0x46: // CPL - Cursor Previous Line
-            let n = normalizedCountParameter(parser, index: 0)
-            cursor.row = max(grid.scrollTop, cursor.row - Int(n))
+            moveCursorUpClamped(by: Int(normalizedCountParameter(parser, index: 0)))
             cursor.col = 0
-            cursor.pendingWrap = false
 
         case 0x47: // CHA - Cursor Character Absolute
             let n = vt_parser_param(parser, 0, 1)
@@ -3134,11 +3125,28 @@ final class TerminalModel {
         }
     }
 
+    @inline(__always)
+    private func moveCursorUpClamped(by count: Int) {
+        let topLimit = cursor.row >= grid.scrollTop ? grid.scrollTop : 0
+        cursor.row = max(topLimit, cursor.row - count)
+        cursor.pendingWrap = false
+    }
+
+    @inline(__always)
+    private func moveCursorDownClamped(by count: Int) {
+        let bottomLimit = cursor.row <= grid.scrollBottom ? grid.scrollBottom : max(0, rows - 1)
+        cursor.row = min(bottomLimit, cursor.row + count)
+        cursor.pendingWrap = false
+    }
+
     // MARK: - Erase
 
     private func handleEraseDisplay(param: Int32) {
         switch param {
         case 0: // Erase from cursor to end of display
+            if !isAlternateScreen && cursor.row == 0 && cursor.col == 0 {
+                onPrimaryScreenClear?()
+            }
             eraseCells(row: cursor.row, fromCol: cursor.col, toCol: cols - 1, selective: false)
             for row in (cursor.row + 1)..<rows {
                 eraseRow(row, selective: false)
@@ -3149,10 +3157,16 @@ final class TerminalModel {
             }
             eraseCells(row: cursor.row, fromCol: 0, toCol: cursor.col, selective: false)
         case 2: // Erase entire display
+            if !isAlternateScreen {
+                onPrimaryScreenClear?()
+            }
             for row in 0..<rows {
                 eraseRow(row, selective: false)
             }
         case 3: // Erase scrollback (xterm extension)
+            if !isAlternateScreen {
+                onPrimaryScreenClear?()
+            }
             onClearScrollback?()
             for row in 0..<rows {
                 eraseRow(row, selective: false)
@@ -5116,6 +5130,7 @@ final class TerminalModel {
         formatOtherKeysMode = 0
         modifyOtherKeysMask = 0
         initTabStops()
+        onPrimaryScreenClear?()
         onPendingUpdateModeChange?(false)
     }
 
@@ -5364,8 +5379,64 @@ final class TerminalModel {
         return primaryGrid.isWrapped(0)
     }
 
-    func resize(newRows: Int, newCols: Int, leadingScrolledPrefix: [Cell] = []) {
+    struct PrimaryResizeAccounting {
+        let leadingTrimmedRowCount: Int
+        let viewportTrimmedRowCount: Int
+        let pulledScrollbackRowCount: Int
+    }
+
+    struct CoalescedResizeSnapshot {
+        let rows: Int
+        let cols: Int
+        let grid: TerminalGrid
+        let alternateGrid: TerminalGrid?
+        let isAlternateScreen: Bool
+        let cursor: CursorState
+        let reportedLinesPerScreen: Int
+        let tabStopWords: [UInt64]
+        let breakSoftWrapOnNextColumnZeroPrint: Bool
+    }
+
+    func captureCoalescedResizeSnapshot() -> CoalescedResizeSnapshot {
+        CoalescedResizeSnapshot(
+            rows: rows,
+            cols: cols,
+            grid: grid.clone(),
+            alternateGrid: alternateGrid?.clone(),
+            isAlternateScreen: isAlternateScreen,
+            cursor: cursor,
+            reportedLinesPerScreen: reportedLinesPerScreen,
+            tabStopWords: tabStopWords,
+            breakSoftWrapOnNextColumnZeroPrint: breakSoftWrapOnNextColumnZeroPrint
+        )
+    }
+
+    func restoreCoalescedResizeSnapshot(_ snapshot: CoalescedResizeSnapshot) {
+        rows = snapshot.rows
+        cols = snapshot.cols
+        grid = snapshot.grid
+        alternateGrid = snapshot.alternateGrid
+        isAlternateScreen = snapshot.isAlternateScreen
+        cursor = snapshot.cursor
+        reportedLinesPerScreen = snapshot.reportedLinesPerScreen
+        tabStopWords = snapshot.tabStopWords
+        breakSoftWrapOnNextColumnZeroPrint = snapshot.breakSoftWrapOnNextColumnZeroPrint
+    }
+
+    @discardableResult
+    func resize(
+        newRows: Int,
+        newCols: Int,
+        leadingScrolledPrefix: [Cell] = [],
+        leadingPrefixFromResizeTrim: Bool = false,
+        pullScrollbackRows: ((Int) -> [TerminalGrid.TrimmedRow])? = nil
+    ) -> PrimaryResizeAccounting {
         let resizeScrollOut = onPrimaryResizeScrollOut ?? onScrollOut
+        var accounting = PrimaryResizeAccounting(
+            leadingTrimmedRowCount: 0,
+            viewportTrimmedRowCount: 0,
+            pulledScrollbackRowCount: 0
+        )
 
         if isAlternateScreen {
             if let primaryGrid = alternateGrid {
@@ -5377,7 +5448,9 @@ final class TerminalModel {
                     cursorRow: savedRow,
                     cursorCol: savedCol,
                     cursorPendingWrap: false,
-                    leadingScrolledPrefix: leadingScrolledPrefix
+                    leadingScrolledPrefix: leadingScrolledPrefix,
+                    leadingPrefixFromResizeTrim: leadingPrefixFromResizeTrim,
+                    pullScrollbackRows: pullScrollbackRows
                 )
                 for trimmed in primaryResult.trimmedRows {
                     resizeScrollOut?(
@@ -5393,9 +5466,16 @@ final class TerminalModel {
                     cursor.savedState?.row = primaryResult.cursorRow
                     cursor.savedState?.col = primaryResult.cursorCol
                 }
+                accounting = PrimaryResizeAccounting(
+                    leadingTrimmedRowCount: primaryResult.leadingTrimmedRowCount,
+                    viewportTrimmedRowCount: primaryResult.viewportTrimmedRowCount,
+                    pulledScrollbackRowCount: primaryResult.pulledScrollbackRowCount
+                )
             }
 
-            let altResult = grid.resize(
+            // Alternate screen (?1049h) is a 2D cell canvas without scrollback.
+            // Never reflow or trim top rows; crop/pad anchored at top-left (0, 0).
+            let altResult = grid.resizeWithoutReflow(
                 newRows: newRows,
                 newCols: newCols,
                 cursorRow: cursor.row,
@@ -5409,13 +5489,17 @@ final class TerminalModel {
             cursor.col = altResult.cursorCol
             cursor.pendingWrap = altResult.cursorPendingWrap
         } else {
+            let savedCursorCoords = cursor.savedState.map { (row: $0.row, col: $0.col) }
             let result = grid.resize(
                 newRows: newRows,
                 newCols: newCols,
                 cursorRow: cursor.row,
                 cursorCol: cursor.col,
                 cursorPendingWrap: cursor.pendingWrap,
-                leadingScrolledPrefix: leadingScrolledPrefix
+                leadingScrolledPrefix: leadingScrolledPrefix,
+                leadingPrefixFromResizeTrim: leadingPrefixFromResizeTrim,
+                savedCursor: savedCursorCoords,
+                pullScrollbackRows: pullScrollbackRows
             )
 
             // Save trimmed rows to scrollback before they are lost
@@ -5430,7 +5514,7 @@ final class TerminalModel {
                 )
             }
 
-            _ = alternateGrid?.resize(
+            _ = alternateGrid?.resizeWithoutReflow(
                 newRows: newRows,
                 newCols: newCols,
                 cursorRow: 0,
@@ -5442,14 +5526,25 @@ final class TerminalModel {
             cursor.row = result.cursorRow
             cursor.col = result.cursorCol
             cursor.pendingWrap = result.cursorPendingWrap
-            if let saved = cursor.savedState {
-                cursor.savedState?.row = max(0, min(saved.row, max(0, newRows - 1)))
-                cursor.savedState?.col = max(0, min(saved.col, max(0, newCols - 1)))
+            if cursor.savedState != nil {
+                if let savedRow = result.savedCursorRow, let savedCol = result.savedCursorCol {
+                    cursor.savedState?.row = savedRow
+                    cursor.savedState?.col = savedCol
+                } else if let saved = cursor.savedState {
+                    cursor.savedState?.row = max(0, min(saved.row, max(0, newRows - 1)))
+                    cursor.savedState?.col = max(0, min(saved.col, max(0, newCols - 1)))
+                }
             }
+            accounting = PrimaryResizeAccounting(
+                leadingTrimmedRowCount: result.leadingTrimmedRowCount,
+                viewportTrimmedRowCount: result.viewportTrimmedRowCount,
+                pulledScrollbackRowCount: result.pulledScrollbackRowCount
+            )
         }
 
         initTabStops()
         clampCursorToVisibleLineWidth()
+        return accounting
     }
 
     func reconcileCachedDimensionsWithActiveGrid() {

@@ -971,6 +971,47 @@ uint32_t ring_buffer_row_count(const RingBuffer *rb) {
     return rb ? rb->row_count : 0;
 }
 
+bool ring_buffer_pop_last_row(RingBuffer *rb) {
+    if (!rb || rb->row_count == 0 || rb->row_tail <= rb->row_head || !rb->rows) {
+        return false;
+    }
+
+    uint64_t new_tail = rb->row_tail - 1;
+    uint32_t last_idx = (uint32_t)(new_tail % rb->row_capacity);
+    RingRowEntry entry = rb->rows[last_idx];
+
+    if (rb->data && entry.length > 0 &&
+        entry.offset < rb->data_capacity &&
+        entry.length <= rb->data_capacity) {
+        size_t first_part = rb->data_capacity - (size_t)entry.offset;
+        if ((size_t)entry.length <= first_part) {
+            ring_buffer_zero_memory(rb->data + entry.offset, entry.length);
+        } else {
+            ring_buffer_zero_memory(rb->data + entry.offset, first_part);
+            ring_buffer_zero_memory(rb->data, (size_t)entry.length - first_part);
+        }
+    }
+
+    memset(&rb->rows[last_idx], 0, sizeof(RingRowEntry));
+    rb->row_tail = new_tail;
+    rb->row_count -= 1;
+    if (rb->bytes_used >= (size_t)entry.length) {
+        rb->bytes_used -= (size_t)entry.length;
+    } else {
+        rb->bytes_used = 0;
+    }
+    if (rb->row_count == 0) {
+        rb->write_offset = 0;
+    } else if (entry.offset < rb->data_capacity) {
+        rb->write_offset = (size_t)entry.offset;
+    }
+
+    if (rb->flags & RING_FLAG_MMAP) {
+        ring_buffer_sync_header(rb);
+    }
+    return true;
+}
+
 uint64_t ring_buffer_evicted_rows(const RingBuffer *rb) {
     return rb ? rb->evicted_rows : 0;
 }

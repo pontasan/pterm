@@ -1141,7 +1141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.refreshCurrentDirectories(for: [controller])
         splitContainerView?.detachControllersForPresentationTransition()
         terminalView?.detachControllerForPresentationTransition()
-        applyRendererSettings(for: controller)
+        _ = applyRendererFontSettingsIfNeeded(for: controller)
 
         // Create focused terminal view wrapped in scroll view
         let sv = TerminalScrollView(frame: presentationHostView().bounds, renderer: renderer)
@@ -1243,7 +1243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         terminalView?.detachControllerForPresentationTransition()
         splitContainerView?.detachControllersForPresentationTransition()
         if let primaryController = orderedControllers.first {
-            applyRendererSettings(for: primaryController)
+            _ = applyRendererFontSettingsIfNeeded(for: primaryController)
         }
 
         let splitView = SplitTerminalContainerView(frame: presentationHostView().bounds,
@@ -1507,18 +1507,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (resolvedName, resolvedSize, metrics.cellWidth, metrics.cellHeight)
     }
 
-    private func applyRendererSettings(for controller: TerminalController) {
+    @discardableResult
+    private func applyRendererFontSettingsIfNeeded(for controller: TerminalController) -> Bool {
         integratedView?.clearPreClampTerminalFont()
         let settings = controller.persistedFontSettings
         let targetFontName = settings.name
         let targetFontSize = CGFloat(settings.size)
         guard renderer.glyphAtlas.fontName != targetFontName ||
                 abs(renderer.glyphAtlas.fontSize - targetFontSize) > 0.001 else {
-            applyAppearanceSettingsToVisibleViews()
-            return
+            return false
         }
 
         renderer.updateFont(name: targetFontName, size: targetFontSize)
+        return true
+    }
+
+    private func applyRendererSettings(for controller: TerminalController) {
+        guard applyRendererFontSettingsIfNeeded(for: controller) else {
+            return
+        }
+
         terminalView?.fontSizeDidChange()
         splitContainerView?.fontSizeDidChange()
         integratedView?.setNeedsDisplay(integratedView?.bounds ?? .zero)

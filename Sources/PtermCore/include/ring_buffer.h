@@ -139,6 +139,14 @@ bool ring_buffer_get_row(const RingBuffer *rb, uint32_t row_index,
 /* Get the number of rows currently stored. */
 uint32_t ring_buffer_row_count(const RingBuffer *rb);
 
+/*
+ * Remove the newest (most recently appended) row from the buffer.
+ * Does not increment evicted_rows (intended for lossless resize unscroll).
+ * Zeroes the removed row bytes to prevent recovery of sensitive content.
+ * Returns true if a row was popped, false if the buffer is empty.
+ */
+bool ring_buffer_pop_last_row(RingBuffer *rb);
+
 /* Get the cumulative number of rows evicted since creation (monotonically increasing). */
 uint64_t ring_buffer_evicted_rows(const RingBuffer *rb);
 
