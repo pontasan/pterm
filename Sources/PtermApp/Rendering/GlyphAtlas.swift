@@ -173,35 +173,58 @@ final class GlyphAtlas {
 
     // MARK: - Font Metrics
 
-    private func calculateCellMetrics() {
-        let ascent = CTFontGetAscent(ctFont)
-        let descent = CTFontGetDescent(ctFont)
-        let leading = CTFontGetLeading(ctFont)
+    static func cellMetrics(
+        fontName: String? = nil,
+        fontSize: CGFloat
+    ) -> (cellWidth: CGFloat, cellHeight: CGFloat, baseline: CGFloat) {
+        let font = makeTerminalFont(name: fontName, size: fontSize)
+        return cellMetrics(for: font)
+    }
 
-        cellHeight = ceil(ascent + descent + leading)
+    private static func cellMetrics(
+        for font: CTFont
+    ) -> (cellWidth: CGFloat, cellHeight: CGFloat, baseline: CGFloat) {
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let leading = CTFontGetLeading(font)
+
+        let cellHeight = ceil(ascent + descent + leading)
         // Keep terminal rows aligned to shared font metrics, but don't push all
         // leading above the baseline. Distributing half of the font leading
         // below the baseline gives descenders a little more room and matches
         // terminal-style line boxes better on low-DPI displays.
-        baseline = ceil(descent + (leading * 0.5))
+        let baseline = ceil(descent + (leading * 0.5))
 
         // Measure 'M' for cell width (monospace font)
         let mChar: [UniChar] = [0x4D] // 'M'
         var glyphs: [CGGlyph] = [0]
-        CTFontGetGlyphsForCharacters(ctFont, mChar, &glyphs, 1)
+        CTFontGetGlyphsForCharacters(font, mChar, &glyphs, 1)
 
         var advance = CGSize.zero
-        CTFontGetAdvancesForGlyphs(ctFont, .horizontal, glyphs, &advance, 1)
-        cellWidth = ceil(advance.width)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advance, 1)
+        let cellWidth = ceil(advance.width)
+        return (cellWidth, cellHeight, baseline)
+    }
+
+    private func calculateCellMetrics() {
+        let metrics = Self.cellMetrics(for: ctFont)
+        cellWidth = metrics.cellWidth
+        cellHeight = metrics.cellHeight
+        baseline = metrics.baseline
     }
 
     // MARK: - Atlas Texture
 
+    private var atlasPixelScale: Int {
+        max(1, Int(ceil(rasterScale)))
+    }
+
     private func createAtlasTexture() {
+        let pixelScale = atlasPixelScale
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm,
-            width: atlasDimension * Int(rasterScale),
-            height: atlasDimension * Int(rasterScale),
+            width: atlasDimension * pixelScale,
+            height: atlasDimension * pixelScale,
             mipmapped: false
         )
         descriptor.usage = [.shaderRead]
@@ -213,10 +236,11 @@ final class GlyphAtlas {
     }
 
     private func createColorAtlasTexture() {
+        let pixelScale = atlasPixelScale
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
-            width: atlasDimension * Int(rasterScale),
-            height: atlasDimension * Int(rasterScale),
+            width: atlasDimension * pixelScale,
+            height: atlasDimension * pixelScale,
             mipmapped: false
         )
         descriptor.usage = [.shaderRead]
@@ -393,8 +417,12 @@ final class GlyphAtlas {
         let scale = rasterScale
         let displayScale = scaleFactor
         let paddingPixels = glyphPaddingPixels
-        let pixelW = Int(ceil(boundingRect.width * scale)) + (paddingPixels * 2)
-        let pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        var pixelW = Int(ceil(boundingRect.width * scale)) + (paddingPixels * 2)
+        var pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        if pixelW > 0, pixelH > 0, displayScale == 1.0, scale == 2.0 {
+            if !pixelW.isMultiple(of: 2) { pixelW += 1 }
+            if !pixelH.isMultiple(of: 2) { pixelH += 1 }
+        }
 
         guard pixelW > 0, pixelH > 0 else {
             // Space or zero-width glyph
@@ -410,8 +438,9 @@ final class GlyphAtlas {
         }
 
         // Check if we need to advance to next row in atlas
-        let atlasPixelW = atlasDimension * Int(scale)
-        let atlasPixelH = atlasDimension * Int(scale)
+        let pixelScale = atlasPixelScale
+        let atlasPixelW = atlasDimension * pixelScale
+        let atlasPixelH = atlasDimension * pixelScale
 
         if packX + pixelW > atlasPixelW {
             packX = 0
@@ -588,11 +617,16 @@ final class GlyphAtlas {
         let displayScale = scaleFactor
         let paddingPixels = glyphPaddingPixels
         let drawingBounds = imageBounds.isNull ? bounds : imageBounds
-        let pixelW = max(1, Int(ceil(max(drawingBounds.width, advance) * scale)) + (paddingPixels * 2))
-        let pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        var pixelW = max(1, Int(ceil(max(drawingBounds.width, advance) * scale)) + (paddingPixels * 2))
+        var pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        if displayScale == 1.0, scale == 2.0 {
+            if !pixelW.isMultiple(of: 2) { pixelW += 1 }
+            if !pixelH.isMultiple(of: 2) { pixelH += 1 }
+        }
 
-        let atlasPixelW = atlasDimension * Int(scale)
-        let atlasPixelH = atlasDimension * Int(scale)
+        let pixelScale = atlasPixelScale
+        let atlasPixelW = atlasDimension * pixelScale
+        let atlasPixelH = atlasDimension * pixelScale
 
         if packX + pixelW > atlasPixelW {
             packX = 0
@@ -601,7 +635,7 @@ final class GlyphAtlas {
         }
 
         if packY + pixelH > atlasPixelH {
-            guard allowAtlasGrowth, growAtlasAndRepack() else {
+            guard allowAtlasGrowth, growAtlasAndRepack(addingCluster: cacheKey) else {
                 return nil
             }
             return clusterGlyphCache[cacheKey]
@@ -691,11 +725,16 @@ final class GlyphAtlas {
         let displayScale = scaleFactor
         let paddingPixels = glyphPaddingPixels
         let drawingBounds = imageBounds.isNull ? bounds : imageBounds
-        let pixelW = max(1, Int(ceil(max(drawingBounds.width, advance) * scale)) + (paddingPixels * 2))
-        let pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        var pixelW = max(1, Int(ceil(max(drawingBounds.width, advance) * scale)) + (paddingPixels * 2))
+        var pixelH = Int(ceil(cellHeight * scale)) + (paddingPixels * 2)
+        if displayScale == 1.0, scale == 2.0 {
+            if !pixelW.isMultiple(of: 2) { pixelW += 1 }
+            if !pixelH.isMultiple(of: 2) { pixelH += 1 }
+        }
 
-        let atlasPixelW = atlasDimension * Int(scale)
-        let atlasPixelH = atlasDimension * Int(scale)
+        let pixelScale = atlasPixelScale
+        let atlasPixelW = atlasDimension * pixelScale
+        let atlasPixelH = atlasDimension * pixelScale
 
         if colorPackX + pixelW > atlasPixelW {
             colorPackX = 0
@@ -1014,11 +1053,16 @@ final class GlyphAtlas {
         return glyphCache[codepoint] != nil
     }
 
-    private func growAtlasAndRepack() -> Bool {
+    private func growAtlasAndRepack(addingCluster key: Cell.GraphemeCacheKey) -> Bool {
         guard atlasDimension < maxAtlasDimension else { return false }
         atlasDimension = nextAtlasDimension(after: atlasDimension)
-        rebuildAtlas()
-        return true
+        rebuildAtlasRetaining(
+            currentGlyphSet().union(prerasterizedASCIISet()),
+            retainedClusters: currentClusterGlyphSet().union([key]),
+            retainedColorClusters: currentColorClusterGlyphSet(),
+            resetToInitialSize: false
+        )
+        return clusterGlyphCache[key] != nil
     }
 
     private func growAtlasAndRepack(addingColorCluster key: Cell.GraphemeCacheKey) -> Bool {

@@ -1548,9 +1548,11 @@ final class IntegratedView: MTKView, NSDraggingSource {
         self.colorPixelFormat = MetalRenderer.renderTargetPixelFormat
         self.clearColor = Self.overviewBackgroundClearColor()
         self.framebufferOnly = true
+        self.autoResizeDrawable = false
         self.isPaused = true
         self.enableSetNeedsDisplay = true
         self.wantsLayer = true
+        self.layer?.contentsScale = currentBackingScaleFactor()
         self.layer?.isOpaque = false
         self.layer?.backgroundColor = NSColor.clear.cgColor
         applyRenderTargetColorSpace()
@@ -1700,23 +1702,47 @@ final class IntegratedView: MTKView, NSDraggingSource {
         setNeedsDisplay(bounds)
     }
 
+    private func currentBackingScaleFactor() -> CGFloat {
+        if let windowScale = window?.backingScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        if let screenScale = NSScreen.main?.backingScaleFactor, screenScale > 0 {
+            return screenScale
+        }
+        return 2.0
+    }
+
     private func syncScaleFactor() {
-        let newScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let newScale = currentBackingScaleFactor()
+        let scaleChanged = (layer?.contentsScale != newScale) || (newScale != renderer.glyphAtlas.scaleFactor)
+        layer?.contentsScale = newScale
         applyRenderTargetColorSpace()
         if newScale != renderer.glyphAtlas.scaleFactor {
             renderer.glyphAtlas.updateScaleFactor(newScale)
             invalidateTextVertexCacheIfNeeded()
         }
-        _ = syncDrawableSizeToBoundsIfNeeded()
+        if scaleChanged {
+            invalidateLayoutCache()
+        }
+        let sizeChanged = syncDrawableSizeToBoundsIfNeeded()
+        if scaleChanged || sizeChanged {
+            setNeedsDisplay(bounds)
+        }
     }
 
     @discardableResult
     private func syncDrawableSizeToBoundsIfNeeded() -> Bool {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let expectedSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        guard expectedSize.width > 0, expectedSize.height > 0 else { return false }
-        guard abs(drawableSize.width - expectedSize.width) > 1 ||
-                abs(drawableSize.height - expectedSize.height) > 1 else {
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        let scale = currentBackingScaleFactor()
+        if layer?.contentsScale != scale {
+            layer?.contentsScale = scale
+        }
+        let expectedSize = CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
+        guard abs(drawableSize.width - expectedSize.width) > 0.5 ||
+                abs(drawableSize.height - expectedSize.height) > 0.5 else {
             return false
         }
         drawableSize = expectedSize
@@ -2193,12 +2219,21 @@ final class IntegratedView: MTKView, NSDraggingSource {
 
     private static let minOverviewUIAtlasFontSize: CGFloat = 11.0
     private static let maxOverviewUIAtlasFontSize: CGFloat = 14.0
+    private(set) var preClampTerminalFont: (name: String, size: CGFloat)?
+
+    func clearPreClampTerminalFont() {
+        preClampTerminalFont = nil
+    }
 
     private func normalizeOverviewUIFontIfNeeded() {
+        let currentName = renderer.glyphAtlas.fontName
         let currentSize = renderer.glyphAtlas.fontSize
         let clampedSize = min(Self.maxOverviewUIAtlasFontSize, max(Self.minOverviewUIAtlasFontSize, currentSize))
         if abs(currentSize - clampedSize) > 0.001 {
-            renderer.updateFont(name: renderer.glyphAtlas.fontName, size: clampedSize)
+            preClampTerminalFont = (name: currentName, size: currentSize)
+            renderer.updateFont(name: currentName, size: clampedSize)
+        } else if let saved = preClampTerminalFont, saved.name != currentName {
+            preClampTerminalFont = nil
         }
         invalidateTextVertexCacheIfNeeded()
     }
@@ -3360,7 +3395,21 @@ extension IntegratedView: MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable,
+        let activeScale = currentBackingScaleFactor()
+        if layer?.contentsScale != activeScale {
+            layer?.contentsScale = activeScale
+            applyRenderTargetColorSpace()
+            invalidateLayoutCache()
+        }
+        if activeScale != renderer.glyphAtlas.scaleFactor {
+            renderer.glyphAtlas.updateScaleFactor(activeScale)
+            invalidateTextVertexCacheIfNeeded()
+            invalidateLayoutCache()
+        }
+        _ = syncDrawableSizeToBoundsIfNeeded()
+        guard view.drawableSize.width > 0,
+              view.drawableSize.height > 0,
+              let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {
             return

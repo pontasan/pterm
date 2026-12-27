@@ -132,7 +132,7 @@ struct TerminalSelection {
 
                 for col in colStart...colEnd {
                     let cell = grid.cell(at: row, col: col)
-                    if cell.isWideContinuation { continue }
+                    if cell.isWideContinuation || cell.isWideWrapSpacer { continue }
                     result.append(cell.renderedString())
                 }
 
@@ -152,7 +152,7 @@ struct TerminalSelection {
             for row in s.row...e.row {
                 for col in s.col...min(e.col, grid.cols - 1) {
                     let cell = grid.cell(at: row, col: col)
-                    if cell.isWideContinuation { continue }
+                    if cell.isWideContinuation || cell.isWideWrapSpacer { continue }
                     result.append(cell.renderedString())
                 }
                 if row < e.row {

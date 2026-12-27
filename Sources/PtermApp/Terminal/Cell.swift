@@ -91,6 +91,12 @@ struct Cell {
     /// Whether this cell is the second half of a double-width character
     var isWideContinuation: Bool
 
+    /// Whether this cell is a 1-column padding spacer placed at the right margin when
+    /// a double-width character soft-wrapped to column 0 of the following row.
+    var isWideWrapSpacer: Bool {
+        !isWideContinuation && width == 0 && !hasInlineImage
+    }
+
     /// Inline image metadata. A value of 0 means this cell is plain text.
     var imageID: UInt32 = 0
     var imageColumns: UInt16 = 0
@@ -136,6 +142,15 @@ struct Cell {
         graphemeTail5: 0,
         graphemeTail6: 0
     )
+
+    static func wideWrapSpacer(attributes: CellAttributes = .default) -> Cell {
+        Cell(
+            codepoint: 0x20,
+            attributes: attributes,
+            width: 0,
+            isWideContinuation: false
+        )
+    }
 
     static func inlineImage(
         id: Int,
@@ -233,7 +248,7 @@ struct Cell {
     }
 
     func renderedString() -> String {
-        if hasInlineImage {
+        if hasInlineImage || isWideContinuation || isWideWrapSpacer {
             return ""
         }
         return TerminalTextEncoding.string(from: graphemeScalars()) ?? ""

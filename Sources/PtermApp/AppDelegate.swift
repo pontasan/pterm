@@ -22,7 +22,12 @@ final class PtermWindow: NSWindow {
     var onInterruptShortcut: (() -> Bool)?
     var onCommandModifierChange: ((Bool) -> Void)?
     var onModifierFlagsChange: ((NSEvent.ModifierFlags) -> Void)?
+    var debugBackingScaleFactorOverrideForTesting: CGFloat?
     private static let supportedModifierMask: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+
+    override var backingScaleFactor: CGFloat {
+        debugBackingScaleFactorOverrideForTesting ?? super.backingScaleFactor
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isBackToIntegratedShortcut(event) {
@@ -979,6 +984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !isTransient {
             ensureWorkspaceExists(named: workspaceName)
         }
+        let defaultFont = activeTerminalFontMetrics()
         do {
             let controller = try manager.addTerminal(
                 initialDirectory: initialDirectory,
@@ -988,8 +994,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 customTitle: customTitle,
                 workspaceName: normalizedWorkspaceName(workspaceName),
                 textEncoding: textEncoding,
-                fontName: fontName ?? renderer.glyphAtlas.fontName,
-                fontSize: fontSize ?? Double(renderer.glyphAtlas.fontSize),
+                fontName: fontName ?? defaultFont.name,
+                fontSize: fontSize ?? Double(defaultFont.size),
                 id: id,
                 startAsynchronously: startAsynchronously,
                 onStartFailure: { error in
@@ -1235,6 +1241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Self.refreshCurrentDirectories(for: orderedControllers)
+        if let primaryController = orderedControllers.first {
+            applyRendererSettings(for: primaryController)
+        }
 
         terminalView?.detachControllerForPresentationTransition()
         splitContainerView?.detachControllersForPresentationTransition()
@@ -1456,7 +1465,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return iv
     }
 
+    /// Resolves the true terminal font settings and cell metrics independently of
+    /// Overview's temporary UI font-size clamping on `renderer.glyphAtlas`.
+    private func activeTerminalFontMetrics() -> (name: String, size: CGFloat, cellWidth: CGFloat, cellHeight: CGFloat) {
+        if let preClamp = integratedView?.preClampTerminalFont {
+            if renderer.glyphAtlas.fontName == preClamp.name,
+               abs(renderer.glyphAtlas.fontSize - preClamp.size) <= 0.001 {
+                return (preClamp.name, preClamp.size, renderer.glyphAtlas.cellWidth, renderer.glyphAtlas.cellHeight)
+            }
+            let metrics = GlyphAtlas.cellMetrics(fontName: preClamp.name, fontSize: preClamp.size)
+            return (preClamp.name, preClamp.size, metrics.cellWidth, metrics.cellHeight)
+        }
+
+        let referenceController: TerminalController? = {
+            switch viewMode {
+            case .focused(let controller):
+                return controller
+            case .split(let controllers):
+                return controllers.first
+            case .integrated:
+                return nil
+            }
+        }()
+
+        guard let referenceController else {
+            return (
+                renderer.glyphAtlas.fontName,
+                renderer.glyphAtlas.fontSize,
+                renderer.glyphAtlas.cellWidth,
+                renderer.glyphAtlas.cellHeight
+            )
+        }
+
+        let persisted = referenceController.persistedFontSettings
+        let resolvedName = persisted.name
+        let resolvedSize = CGFloat(persisted.size)
+        if renderer.glyphAtlas.fontName == resolvedName,
+           abs(renderer.glyphAtlas.fontSize - resolvedSize) <= 0.001 {
+            return (resolvedName, resolvedSize, renderer.glyphAtlas.cellWidth, renderer.glyphAtlas.cellHeight)
+        }
+
+        let metrics = GlyphAtlas.cellMetrics(fontName: resolvedName, fontSize: resolvedSize)
+        return (resolvedName, resolvedSize, metrics.cellWidth, metrics.cellHeight)
+    }
+
     private func applyRendererSettings(for controller: TerminalController) {
+        integratedView?.clearPreClampTerminalFont()
         let settings = controller.persistedFontSettings
         let targetFontName = settings.name
         let targetFontSize = CGFloat(settings.size)
@@ -1927,6 +1981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Apply the new font to the renderer and propagate to all terminals.
             // Without synchronizeControllerFontSettings(), per-terminal persisted
             // font settings would override the global config on the next view switch.
+            integratedView?.clearPreClampTerminalFont()
             renderer.updateFont(name: fontName, size: fontSize)
             synchronizeControllerFontSettings()
             relayoutTerminalsForFontChange()
@@ -1953,7 +2008,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Font Size
 
     private func applyFontSize(_ newSize: CGFloat) {
-        let previousSize = renderer.glyphAtlas.fontSize
+        let previousSize = activeTerminalFontMetrics().size
+        integratedView?.clearPreClampTerminalFont()
         renderer.updateFontSize(newSize)
         guard abs(renderer.glyphAtlas.fontSize - previousSize) > 0.001 else { return }
 
@@ -1998,12 +2054,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func fontSizeIncrease(_ sender: Any?) {
-        let current = renderer.glyphAtlas.fontSize
+        let current = activeTerminalFontMetrics().size
         applyFontSize(current + MetalRenderer.fontSizeStep)
     }
 
     @objc func fontSizeDecrease(_ sender: Any?) {
-        let current = renderer.glyphAtlas.fontSize
+        let current = activeTerminalFontMetrics().size
         applyFontSize(current - MetalRenderer.fontSizeStep)
     }
 
@@ -4236,8 +4292,9 @@ extension AppDelegate: NSWindowDelegate {
     private func synchronizeWindowLayout(shouldPersistSession: Bool) {
         guard isWindowLayoutReady else { return }
 
-        // Update full-size grid dimensions for all terminals
-        let pad = renderer.gridPadding * 2
+        // Update full-size grid dimensions for terminals using true terminal font metrics
+        let fontMetrics = activeTerminalFontMetrics()
+        let pad = fontMetrics.cellWidth * 2
         layoutTitlebarBackButton()
         layoutTitlebarAIRoomChatButton()
         statusBarView.frame = statusBarFrame()
@@ -4249,9 +4306,18 @@ extension AppDelegate: NSWindowDelegate {
         integratedView?.frame = presentationBounds
         scrollbarOverlay?.frame = presentationBounds
         let contentBounds = availableContentFrame()
-        let cols = max(1, Int((contentBounds.width - pad) / renderer.glyphAtlas.cellWidth))
-        let rows = max(1, Int((contentBounds.height - pad) / renderer.glyphAtlas.cellHeight))
-        manager.updateFullSize(rows: rows, cols: cols)
+        let cols = max(1, Int((contentBounds.width - pad) / fontMetrics.cellWidth))
+        let rows = max(1, Int((contentBounds.height - pad) / fontMetrics.cellHeight))
+        switch viewMode {
+        case .focused(let controller):
+            terminalScrollView?.refreshViewportLayoutAndTerminalSize()
+            manager.updateFullSize(rows: rows, cols: cols, excluding: [controller.id])
+        case .split(let controllers):
+            splitContainerView?.layoutSubtreeIfNeeded()
+            manager.updateFullSize(rows: rows, cols: cols, excluding: Set(controllers.map(\.id)))
+        case .integrated:
+            manager.updateFullSize(rows: rows, cols: cols)
+        }
         updateWindowTitle()
         if shouldPersistSession {
             requestSessionPersist()
@@ -4320,11 +4386,17 @@ extension AppDelegate: NSWindowDelegate {
     }
 
     private func syncVisibleRenderScaleFactors() {
-        layoutTitlebarBackButton()
-        layoutTitlebarAIRoomChatButton()
+        if isWindowLayoutReady {
+            normalizeHostedContentFrame()
+            synchronizeWindowLayout(shouldPersistSession: false)
+        } else {
+            layoutTitlebarBackButton()
+            layoutTitlebarAIRoomChatButton()
+        }
         integratedView?.syncScaleFactorIfNeeded()
         terminalView?.syncScaleFactorIfNeeded()
         splitContainerView?.syncScaleFactorIfNeeded()
+        terminalScrollView?.syncScroller()
     }
 
     private func releaseInactiveRenderingResourcesNow() {
@@ -5595,7 +5667,7 @@ extension AppDelegate: MCPToolProvider {
     }
 
     private static func mcpRenderedVisibleText(for cell: Cell) -> String? {
-        guard !cell.isWideContinuation, !cell.hasInlineImage else { return nil }
+        guard !cell.isWideContinuation, !cell.isWideWrapSpacer, !cell.hasInlineImage else { return nil }
         let rendered = cell.renderedString()
         return rendered.isEmpty ? " " : rendered
     }

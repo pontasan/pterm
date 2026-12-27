@@ -487,12 +487,13 @@ final class TerminalGrid {
         }
 
         let offset = physicalRow * cols
+        let writtenCellCount = fullRowCount * 2
         cells.withUnsafeMutableBufferPointer { cellBuffer in
             guard let destination = cellBuffer.baseAddress?.advanced(by: offset) else { return }
             Self.writeDoubleWidthDefaultCells(into: destination, from: codepoints, count: fullRowCount)
         }
         physicalBlankRows[physicalRow] = false
-        physicalSparsePrefixCounts[physicalRow] = cols
+        physicalSparsePrefixCounts[physicalRow] = writtenCellCount
         rowEncodingHintStates[physicalRow] = .dirty
     }
 
@@ -723,9 +724,34 @@ final class TerminalGrid {
     struct ResizeResult {
         let cursorRow: Int
         let cursorCol: Int
+        let cursorPendingWrap: Bool
         /// Rows that were pushed off the top of the grid.
         /// These should be saved to scrollback to prevent data loss.
         let trimmedRows: [TrimmedRow]
+
+        init(
+            cursorRow: Int,
+            cursorCol: Int,
+            cursorPendingWrap: Bool = false,
+            trimmedRows: [TrimmedRow]
+        ) {
+            self.cursorRow = cursorRow
+            self.cursorCol = cursorCol
+            self.cursorPendingWrap = cursorPendingWrap
+            self.trimmedRows = trimmedRows
+        }
+    }
+
+    private struct ReconstructedLogicalLine {
+        var cells: [Cell]
+        let hadWrittenContent: Bool
+        let startsSoftWrapped: Bool
+    }
+
+    private struct WrappedLineSegment {
+        let cells: [Cell]
+        let logicalStart: Int
+        let consumedCount: Int
     }
 
     // MARK: - Resize with Re-wrap
@@ -733,50 +759,109 @@ final class TerminalGrid {
     /// Resize the grid with intelligent line re-wrapping.
     /// Returns the new cursor position and any rows trimmed from the top
     /// (which the caller should save to scrollback).
-    func resize(newRows: Int, newCols: Int, cursorRow: Int, cursorCol: Int) -> ResizeResult {
-        if newCols == cols {
+    func resize(
+        newRows: Int,
+        newCols: Int,
+        cursorRow: Int,
+        cursorCol: Int,
+        cursorPendingWrap: Bool = false,
+        leadingScrolledPrefix: [Cell] = []
+    ) -> ResizeResult {
+        guard newRows > 0, newCols > 0 else {
+            return ResizeResult(cursorRow: 0, cursorCol: 0, cursorPendingWrap: false, trimmedRows: [])
+        }
+        if newCols == cols && leadingScrolledPrefix.isEmpty {
             // Column count unchanged — simple row adjustment
-            return resizeRowsOnly(newRows: newRows, cursorRow: cursorRow, cursorCol: cursorCol)
+            return resizeRowsOnly(
+                newRows: newRows,
+                cursorRow: cursorRow,
+                cursorCol: cursorCol,
+                cursorPendingWrap: cursorPendingWrap
+            )
         }
 
-        // 1. Collect logical lines by joining soft-wrapped rows
-        let logicalLines = collectLogicalLines()
+        // 1. Reconstruct logical lines and exact logical cursor coordinates in one pass.
+        let collected = collectLogicalLinesAndCursor(
+            cursorRow: cursorRow,
+            cursorCol: cursorCol,
+            cursorPendingWrap: cursorPendingWrap,
+            leadingScrolledPrefix: leadingScrolledPrefix
+        )
+        let logicalLines = collected.lines
+        let cursorLogicalIdx = collected.cursorLineIndex
+        let cursorLogicalCol = collected.cursorColumnOffset
 
-        // 2. Find cursor position in logical line space
-        let (cursorLogicalIdx, cursorLogicalCol) = mapCursorToLogical(
-            cursorRow: cursorRow, cursorCol: cursorCol)
-
-        // 3. Re-wrap logical lines at new column width
+        // 2. Re-wrap logical lines at new column width while preserving wide-character pairs.
         var newCells = [Cell]()
         var newWrapped = [Bool]()
         var newLineAttributes = [TerminalLineAttribute]()
         var newCursorRow = 0
-        var newCursorCol = cursorLogicalCol
+        var newCursorCol = 0
+        var newCursorPendingWrap = false
 
         for (lineIdx, logicalLine) in logicalLines.enumerated() {
-            let wrappedRows = wrapLogicalLine(logicalLine, cols: newCols)
+            let wrappedSegments = wrapLogicalLineSegments(logicalLine.cells, cols: newCols)
+            let firstSegmentGridRow = newCells.count / newCols
 
-            for (rowInLine, rowCells) in wrappedRows.enumerated() {
-                // Track cursor position
-                if lineIdx == cursorLogicalIdx {
-                    let offsetInLine = rowInLine * newCols
-                    if cursorLogicalCol >= offsetInLine &&
-                       cursorLogicalCol < offsetInLine + newCols {
-                        newCursorRow = newCells.count / newCols
-                        newCursorCol = cursorLogicalCol - offsetInLine
+            for (rowInLine, segment) in wrappedSegments.enumerated() {
+                newCells.append(contentsOf: segment.cells)
+                if segment.cells.count < newCols {
+                    newCells.append(contentsOf:
+                        repeatElement(Cell.empty, count: newCols - segment.cells.count))
+                }
+                let rowIsWrapped = rowInLine == 0 ? logicalLine.startsSoftWrapped : true
+                newWrapped.append(rowIsWrapped)
+                newLineAttributes.append(.singleWidth)
+            }
+
+            if lineIdx == cursorLogicalIdx {
+                let lastSegmentIndex = max(0, wrappedSegments.count - 1)
+                let lastSegmentGridRow = firstSegmentGridRow + lastSegmentIndex
+                if cursorLogicalCol < logicalLine.cells.count {
+                    var matchedIndex = lastSegmentIndex
+                    for (segIdx, segment) in wrappedSegments.enumerated() {
+                        if cursorLogicalCol < segment.logicalStart + segment.consumedCount {
+                            matchedIndex = segIdx
+                            break
+                        }
+                    }
+                    let matchedSegment = wrappedSegments[matchedIndex]
+                    newCursorRow = firstSegmentGridRow + matchedIndex
+                    newCursorCol = min(newCols - 1, max(0, cursorLogicalCol - matchedSegment.logicalStart))
+                    newCursorPendingWrap = false
+                } else {
+                    let lastSegment = wrappedSegments[lastSegmentIndex]
+                    let extraCols = max(0, cursorLogicalCol - lastSegment.logicalStart)
+                    if !logicalLine.hadWrittenContent {
+                        newCursorRow = lastSegmentGridRow
+                        newCursorCol = min(extraCols, newCols - 1)
+                        newCursorPendingWrap = false
+                    } else if extraCols < newCols {
+                        newCursorRow = lastSegmentGridRow
+                        newCursorCol = extraCols
+                        newCursorPendingWrap = false
+                    } else if extraCols % newCols == 0 {
+                        let extraBlankRows = (extraCols / newCols) - 1
+                        if extraBlankRows > 0 {
+                            newCells.append(contentsOf: repeatElement(Cell.empty, count: extraBlankRows * newCols))
+                            newWrapped.append(contentsOf: repeatElement(true, count: extraBlankRows))
+                            newLineAttributes.append(contentsOf: repeatElement(.singleWidth, count: extraBlankRows))
+                        }
+                        newCursorRow = lastSegmentGridRow + extraBlankRows
+                        newCursorCol = newCols - 1
+                        newCursorPendingWrap = true
+                    } else {
+                        let extraBlankRows = extraCols / newCols
+                        if extraBlankRows > 0 {
+                            newCells.append(contentsOf: repeatElement(Cell.empty, count: extraBlankRows * newCols))
+                            newWrapped.append(contentsOf: repeatElement(true, count: extraBlankRows))
+                            newLineAttributes.append(contentsOf: repeatElement(.singleWidth, count: extraBlankRows))
+                        }
+                        newCursorRow = lastSegmentGridRow + extraBlankRows
+                        newCursorCol = extraCols % newCols
+                        newCursorPendingWrap = false
                     }
                 }
-
-                newCells.append(contentsOf: rowCells)
-                // Pad to full row width
-                if rowCells.count < newCols {
-                    newCells.append(contentsOf:
-                        Array(repeating: Cell.empty, count: newCols - rowCells.count))
-                }
-
-                // First row of a logical line: not wrapped. Subsequent: wrapped.
-                newWrapped.append(rowInLine > 0)
-                newLineAttributes.append(.singleWidth)
             }
         }
 
@@ -861,11 +946,95 @@ final class TerminalGrid {
         let clampedRow = max(0, min(newRows - 1, newCursorRow))
         let clampedCol = max(0, min(newCols - 1, newCursorCol))
         debugAssertInternalInvariants()
-        return ResizeResult(cursorRow: clampedRow, cursorCol: clampedCol, trimmedRows: trimmedRows)
+        return ResizeResult(
+            cursorRow: clampedRow,
+            cursorCol: clampedCol,
+            cursorPendingWrap: newCursorPendingWrap && clampedCol == newCols - 1,
+            trimmedRows: trimmedRows
+        )
+    }
+
+    /// Resize without soft-wrap reflow (used for alternate-screen TUI buffers).
+    func resizeWithoutReflow(newRows: Int, newCols: Int, cursorRow: Int, cursorCol: Int) -> ResizeResult {
+        guard newRows > 0, newCols > 0 else {
+            return ResizeResult(cursorRow: 0, cursorCol: 0, cursorPendingWrap: false, trimmedRows: [])
+        }
+        let dimensions = readableDimensions()
+        let readableRowCount = min(rows, dimensions.rows)
+        var newCells: [Cell] = []
+        newCells.reserveCapacity(newRows * newCols)
+        var newLineAttributes: [TerminalLineAttribute] = []
+        newLineAttributes.reserveCapacity(newRows)
+
+        for row in 0..<newRows {
+            if row < readableRowCount {
+                var rowData = materializedRowCells(row)
+                if rowData.count > newCols {
+                    rowData = Array(rowData.prefix(newCols))
+                    // If cropping sliced off the second half of a wide character at newCols - 1,
+                    // replace the dangling wide lead cell with an empty space.
+                    if newCols > 0, rowData[newCols - 1].width == 2, !rowData[newCols - 1].isWideContinuation {
+                        var blank = Cell.empty
+                        blank.attributes.background = rowData[newCols - 1].attributes.background
+                        rowData[newCols - 1] = blank
+                    }
+                } else if rowData.count < newCols {
+                    rowData.append(contentsOf: repeatElement(Cell.empty, count: newCols - rowData.count))
+                }
+                newCells.append(contentsOf: rowData)
+                newLineAttributes.append(lineAttribute(at: row))
+            } else {
+                newCells.append(contentsOf: repeatElement(Cell.empty, count: newCols))
+                newLineAttributes.append(.singleWidth)
+            }
+        }
+
+        self.rows = newRows
+        self.cols = newCols
+        self.cells = newCells
+        self.emptyRowTemplate = Array(repeating: Cell.empty, count: newCols)
+        self.rowEncodingHintStates = Array(repeating: .dirty, count: newRows)
+        self.rowOrder.removeAll(keepingCapacity: true)
+        self.hasRowPermutation = false
+        self.rowOrderHead = 0
+        self.setWrappedFlags(Array(repeating: false, count: newRows))
+        self.physicalLineAttributes = newLineAttributes
+        self.nonSingleWidthLineCount = newLineAttributes.reduce(into: 0) { count, attribute in
+            if attribute.isDoubleWidth {
+                count += 1
+            }
+        }
+        self.physicalMayContainProtectedCells = stride(from: 0, to: newCells.count, by: newCols).map { start in
+            newCells[start..<(start + newCols)].contains { $0.attributes.decProtected }
+        }
+        self.physicalBlankRows = stride(from: 0, to: newCells.count, by: newCols).map { start in
+            newCells[start..<(start + newCols)].allSatisfy { cell in
+                cell.codepoint == Cell.empty.codepoint &&
+                cell.attributes == .default &&
+                cell.width == Cell.empty.width &&
+                !cell.isWideContinuation
+            }
+        }
+        self.physicalSparsePrefixCounts = Array(repeating: 0, count: newRows)
+        self.scrollTop = 0
+        self.scrollBottom = newRows - 1
+
+        let clampedRow = max(0, min(newRows - 1, cursorRow))
+        var clampedCol = max(0, min(newCols - 1, cursorCol))
+        if clampedCol > 0, newCells[clampedRow * newCols + clampedCol].isWideContinuation {
+            clampedCol -= 1
+        }
+        debugAssertInternalInvariants()
+        return ResizeResult(cursorRow: clampedRow, cursorCol: clampedCol, cursorPendingWrap: false, trimmedRows: [])
     }
 
     /// Simple row-only resize (column count unchanged).
-    private func resizeRowsOnly(newRows: Int, cursorRow: Int, cursorCol: Int) -> ResizeResult {
+    private func resizeRowsOnly(
+        newRows: Int,
+        cursorRow: Int,
+        cursorCol: Int,
+        cursorPendingWrap: Bool = false
+    ) -> ResizeResult {
         let dimensions = readableDimensions()
         let readableRowCount = min(rows, dimensions.rows)
         var newCursorRow = cursorRow
@@ -952,94 +1121,229 @@ final class TerminalGrid {
         self.scrollBottom = newRows - 1
 
         debugAssertInternalInvariants()
+        let clampedCol = cols > 0 ? max(0, min(cols - 1, cursorCol)) : 0
         return ResizeResult(
             cursorRow: max(0, min(newRows - 1, newCursorRow)),
-            cursorCol: cursorCol,
+            cursorCol: clampedCol,
+            cursorPendingWrap: cursorPendingWrap && cols > 0 && clampedCol == cols - 1,
             trimmedRows: trimmedRows
         )
     }
 
-    /// Collect logical lines by joining soft-wrapped rows.
-    private func collectLogicalLines() -> [[Cell]] {
-        var logicalLines = [[Cell]]()
-        var currentLine = [Cell]()
+    private func materializedRowCells(_ row: Int) -> [Cell] {
+        guard cols > 0 else { return [] }
+        let slice = rowCells(row)
+        if slice.count == cols {
+            return Array(slice)
+        }
+        if slice.count > cols {
+            return Array(slice.prefix(cols))
+        }
+        var full = Array(slice)
+        full.reserveCapacity(cols)
+        full.append(contentsOf: repeatElement(Cell.empty, count: cols - slice.count))
+        return full
+    }
 
-        for row in 0..<rows {
-            let rowCells = Array(rowCells(row))
+    /// Reconstruct logical lines by joining soft-wrapped rows while preserving exact
+    /// intermediate spaces, stripping wide-wrap spacers, and tracking the cursor's
+    /// exact logical column offset.
+    private func collectLogicalLinesAndCursor(
+        cursorRow: Int,
+        cursorCol: Int,
+        cursorPendingWrap: Bool,
+        leadingScrolledPrefix: [Cell]
+    ) -> (lines: [ReconstructedLogicalLine], cursorLineIndex: Int, cursorColumnOffset: Int) {
+        let dimensions = readableDimensions()
+        let rowCount = min(rows, dimensions.rows)
+        guard rowCount > 0, cols > 0 else {
+            return (
+                [ReconstructedLogicalLine(cells: [], hadWrittenContent: false, startsSoftWrapped: false)],
+                0,
+                0
+            )
+        }
 
-            if row == 0 || !isWrapped(row) {
-                // Start of a new logical line
-                if row > 0 {
-                    logicalLines.append(currentLine)
+        let safeCursorRow = max(0, min(rowCount - 1, cursorRow))
+        let safeCursorCol = max(0, min(cols - 1, cursorCol))
+        let cleanLeadingPrefix = leadingScrolledPrefix.filter { !$0.isWideWrapSpacer }
+
+        var logicalLines: [ReconstructedLogicalLine] = []
+        var cursorLineIndex = 0
+        var cursorColumnOffset = safeCursorCol
+
+        var startRow = 0
+        while startRow < rowCount {
+            var endRow = startRow
+            while endRow + 1 < rowCount && isWrapped(endRow + 1) {
+                endRow += 1
+            }
+
+            let isFirstGroup = startRow == 0
+            let hasLeadingPrefix = isFirstGroup && !cleanLeadingPrefix.isEmpty
+            let startsSoftWrapped = isFirstGroup && !hasLeadingPrefix && isWrapped(0)
+
+            var lineCells: [Cell] = hasLeadingPrefix ? cleanLeadingPrefix : []
+            if endRow > startRow {
+                lineCells.reserveCapacity(lineCells.count + (endRow - startRow + 1) * cols)
+            }
+
+            for r in startRow...endRow {
+                let fullRow = materializedRowCells(r)
+                let rowStartOffset = lineCells.count
+                let isIntermediate = r < endRow
+
+                if isIntermediate {
+                    var effectiveCount = fullRow.count
+                    while effectiveCount > 0 && fullRow[effectiveCount - 1].isWideWrapSpacer {
+                        effectiveCount -= 1
+                    }
+                    if r == safeCursorRow {
+                        cursorLineIndex = logicalLines.count
+                        let colInRow = (cursorPendingWrap && safeCursorCol >= cols - 1)
+                            ? effectiveCount
+                            : min(safeCursorCol, effectiveCount)
+                        cursorColumnOffset = rowStartOffset + colInRow
+                    }
+                    lineCells.append(contentsOf: fullRow.prefix(effectiveCount))
+                } else {
+                    var effectiveEnd = Self.trimmedContentEnd(of: fullRow)
+                    if r == safeCursorRow {
+                        cursorLineIndex = logicalLines.count
+                        let colInRow = (cursorPendingWrap && safeCursorCol >= cols - 1)
+                            ? cols
+                            : safeCursorCol
+                        cursorColumnOffset = rowStartOffset + colInRow
+                        if effectiveEnd > 0 || r > startRow || hasLeadingPrefix {
+                            effectiveEnd = max(effectiveEnd, min(colInRow, fullRow.count))
+                        }
+                    }
+                    lineCells.append(contentsOf: fullRow.prefix(effectiveEnd))
                 }
-                currentLine = trimTrailingEmpty(rowCells)
+            }
+
+            let hadWrittenContent =
+                !lineCells.isEmpty ||
+                endRow > startRow ||
+                hasLeadingPrefix ||
+                (safeCursorRow >= startRow && safeCursorRow <= endRow && cursorPendingWrap)
+
+            logicalLines.append(
+                ReconstructedLogicalLine(
+                    cells: lineCells,
+                    hadWrittenContent: hadWrittenContent,
+                    startsSoftWrapped: startsSoftWrapped
+                )
+            )
+            startRow = endRow + 1
+        }
+
+        return (logicalLines, cursorLineIndex, cursorColumnOffset)
+    }
+
+    /// Wrap a logical line of cells into rows of the given width without splitting double-width characters.
+    private func wrapLogicalLineSegments(_ rawLine: [Cell], cols newCols: Int) -> [WrappedLineSegment] {
+        guard newCols > 0 else {
+            return [WrappedLineSegment(cells: [], logicalStart: 0, consumedCount: 0)]
+        }
+        if rawLine.isEmpty {
+            return [WrappedLineSegment(cells: [], logicalStart: 0, consumedCount: 0)]
+        }
+
+        // Sanitize any corrupted orphaned continuation cells in place so col 0 is never a continuation.
+        var line = rawLine
+        var scan = 0
+        while scan < line.count {
+            if line[scan].isWideContinuation {
+                line[scan] = .empty
+                scan += 1
+            } else if line[scan].width == 2 {
+                if scan + 1 < line.count && line[scan + 1].isWideContinuation {
+                    scan += 2
+                } else if newCols >= 2 {
+                    let cont = Cell(codepoint: 0, attributes: line[scan].attributes, width: 0, isWideContinuation: true)
+                    line.insert(cont, at: scan + 1)
+                    scan += 2
+                } else {
+                    scan += 1
+                }
             } else {
-                // Continuation (soft wrap) — append to current logical line
-                // Restore to full width before appending
-                let fullPrev = padToWidth(currentLine, width: cols)
-                currentLine = fullPrev + trimTrailingEmpty(rowCells)
+                scan += 1
             }
         }
-        logicalLines.append(currentLine)
 
-        return logicalLines
-    }
-
-    /// Map cursor position (row, col) to logical line index and offset.
-    private func mapCursorToLogical(cursorRow: Int, cursorCol: Int) -> (lineIdx: Int, colInLine: Int) {
-        var logicalIdx = 0
-        var rowInLogical = 0
-
-        for row in 0..<rows {
-            if row > 0 && !isWrapped(row) {
-                logicalIdx += 1
-                rowInLogical = 0
-            }
-            if row == cursorRow {
-                return (logicalIdx, rowInLogical * cols + cursorCol)
-            }
-            rowInLogical += 1
-        }
-        return (logicalIdx, cursorCol)
-    }
-
-    /// Wrap a logical line of cells into rows of the given width.
-    private func wrapLogicalLine(_ line: [Cell], cols newCols: Int) -> [[Cell]] {
-        if line.isEmpty {
-            return [[]]  // One empty row
-        }
-
-        var result = [[Cell]]()
+        var result: [WrappedLineSegment] = []
         var idx = 0
 
         while idx < line.count {
-            let end = min(idx + newCols, line.count)
-            let row = Array(line[idx..<end])
-            result.append(row)
-            idx = end
+            if newCols == 1 {
+                var cell = line[idx]
+                let step = (cell.width == 2 && idx + 1 < line.count && line[idx + 1].isWideContinuation) ? 2 : 1
+                if cell.width == 2 {
+                    cell.width = 1
+                }
+                result.append(WrappedLineSegment(cells: [cell], logicalStart: idx, consumedCount: step))
+                idx += step
+                continue
+            }
+
+            var end = min(idx + newCols, line.count)
+            if end - idx == newCols && line[end - 1].width == 2 && !line[end - 1].isWideContinuation {
+                end -= 1
+                var rowCells = Array(line[idx..<end])
+                if end < line.count {
+                    var spacerAttrs = CellAttributes.default
+                    spacerAttrs.background = line[end].attributes.background
+                    rowCells.append(Cell.wideWrapSpacer(attributes: spacerAttrs))
+                }
+                result.append(
+                    WrappedLineSegment(
+                        cells: rowCells,
+                        logicalStart: idx,
+                        consumedCount: end - idx
+                    )
+                )
+                idx = end
+            } else {
+                let rowCells = Array(line[idx..<end])
+                result.append(
+                    WrappedLineSegment(
+                        cells: rowCells,
+                        logicalStart: idx,
+                        consumedCount: end - idx
+                    )
+                )
+                idx = end
+            }
         }
 
         if result.isEmpty {
-            result.append([])
+            result.append(WrappedLineSegment(cells: [], logicalStart: 0, consumedCount: 0))
         }
-
         return result
     }
 
-    /// Trim trailing empty (space) cells from a row.
-    private func trimTrailingEmpty(_ rowCells: [Cell]) -> [Cell] {
+    /// Return the prefix length excluding trailing unwritten default-empty or wide-wrap spacer cells.
+    static func trimmedContentEnd(of rowCells: [Cell]) -> Int {
         var end = rowCells.count
-        while end > 0 && rowCells[end - 1].codepoint == 0x20
-                       && rowCells[end - 1].attributes == .default {
-            end -= 1
+        while end > 0 {
+            let cell = rowCells[end - 1]
+            if cell.isWideWrapSpacer {
+                end -= 1
+                continue
+            }
+            if cell.codepoint == 0x20 &&
+                cell.attributes == .default &&
+                cell.width == 1 &&
+                !cell.isWideContinuation &&
+                !cell.hasInlineImage &&
+                !cell.hasGraphemeTail {
+                end -= 1
+                continue
+            }
+            break
         }
-        return Array(rowCells.prefix(end))
-    }
-
-    /// Pad a cell array to a given width with empty cells.
-    private func padToWidth(_ line: [Cell], width: Int) -> [Cell] {
-        if line.count >= width { return line }
-        return line + Array(repeating: Cell.empty, count: width - line.count)
+        return end
     }
 
     // MARK: - Row Data

@@ -526,9 +526,11 @@ final class TerminalView: MTKView, NSTextInputClient {
         self.enableSetNeedsDisplay = true
         self.registerForDraggedTypes([.fileURL])
         self.wantsLayer = true
+        self.layer?.contentsScale = currentBackingScaleFactor()
         applyRenderTargetColorSpace()
         demandDrivenRendering = true
         updateOpacityMode()
+        syncScaleFactor()
 
         _ = self.becomeFirstResponder()
     }
@@ -644,19 +646,35 @@ final class TerminalView: MTKView, NSTextInputClient {
         metalLayer.displaySyncEnabled = false
     }
 
+    private func currentBackingScaleFactor() -> CGFloat {
+        if let windowScale = window?.backingScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        if let screenScale = NSScreen.main?.backingScaleFactor, screenScale > 0 {
+            return screenScale
+        }
+        return 2.0
+    }
+
     private func expectedDrawableSize(for scale: CGFloat) -> CGSize {
         guard !renderingSuppressed, bounds.width > 0, bounds.height > 0 else { return .zero }
-        return CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        return CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
     }
 
     @discardableResult
     private func syncDrawableSizeToBoundsIfNeeded() -> Bool {
         guard !renderingSuppressed else { return false }
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = currentBackingScaleFactor()
+        if layer?.contentsScale != scale {
+            layer?.contentsScale = scale
+        }
         let expectedSize = expectedDrawableSize(for: scale)
         guard expectedSize.width > 0, expectedSize.height > 0 else { return false }
-        guard abs(drawableSize.width - expectedSize.width) > 1 ||
-                abs(drawableSize.height - expectedSize.height) > 1 else {
+        guard abs(drawableSize.width - expectedSize.width) > 0.5 ||
+                abs(drawableSize.height - expectedSize.height) > 0.5 else {
             return false
         }
         drawableSize = expectedSize
@@ -690,9 +708,9 @@ final class TerminalView: MTKView, NSTextInputClient {
 
         isPaused = demandDrivenRendering
         enableSetNeedsDisplay = demandDrivenRendering
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = currentBackingScaleFactor()
         let expectedSize = expectedDrawableSize(for: scale)
-        if abs(drawableSize.width - expectedSize.width) > 1 || abs(drawableSize.height - expectedSize.height) > 1 {
+        if abs(drawableSize.width - expectedSize.width) > 0.5 || abs(drawableSize.height - expectedSize.height) > 0.5 {
             drawableSize = expectedSize
         }
         syncScaleFactor()
@@ -704,19 +722,33 @@ final class TerminalView: MTKView, NSTextInputClient {
     /// Synchronize the glyph atlas scale factor with the current display.
     private func syncScaleFactor() {
         guard let renderer = renderer else { return }
-        let newScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let newScale = currentBackingScaleFactor()
+        let scaleChanged = (layer?.contentsScale != newScale) || (newScale != renderer.glyphAtlas.scaleFactor)
+        layer?.contentsScale = newScale
+        for imageLayer in inlineImageLayers.values {
+            imageLayer.contentsScale = newScale
+        }
         applyRenderTargetColorSpace()
         if newScale != renderer.glyphAtlas.scaleFactor {
             renderer.glyphAtlas.updateScaleFactor(newScale)
             updateTerminalSize(notificationMode: .immediateAndDeferred)
         }
         let expectedSize = expectedDrawableSize(for: newScale)
-        if abs(drawableSize.width - expectedSize.width) > 1 || abs(drawableSize.height - expectedSize.height) > 1 {
+        var sizeChanged = false
+        if abs(drawableSize.width - expectedSize.width) > 0.5 || abs(drawableSize.height - expectedSize.height) > 0.5 {
             drawableSize = expectedSize
+            sizeChanged = true
         }
         updateMarkedTextOverlay()
+        if hasMarkedText() {
+            inputContext?.invalidateCharacterCoordinates()
+        }
         if !renderingSuppressed {
-            requestDisplayUpdate()
+            if scaleChanged || sizeChanged {
+                requestInteractiveDisplayUpdate()
+            } else {
+                requestDisplayUpdate()
+            }
         }
     }
 
@@ -912,7 +944,7 @@ final class TerminalView: MTKView, NSTextInputClient {
         let textLayer = CATextLayer()
         textLayer.isHidden = true
         textLayer.alignmentMode = .left
-        textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        textLayer.contentsScale = currentBackingScaleFactor()
         layer?.addSublayer(textLayer)
         markedTextLayer = textLayer
     }
@@ -1038,6 +1070,7 @@ final class TerminalView: MTKView, NSTextInputClient {
                 inlineImageLayers[placement.index] = layer
                 return layer
             }()
+            imageLayer.contentsScale = currentBackingScaleFactor()
             imageLayer.frame = frame
             imageLayer.contents = cgImage
             imageLayer.isHidden = false
@@ -2642,7 +2675,7 @@ final class TerminalView: MTKView, NSTextInputClient {
         let font = NSFont(name: renderer.glyphAtlas.fontName, size: renderer.glyphAtlas.fontSize)
             ?? NSFont.monospacedSystemFont(ofSize: renderer.glyphAtlas.fontSize, weight: .regular)
         let cursorRect = currentCursorRect()
-        markedTextLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        markedTextLayer.contentsScale = currentBackingScaleFactor()
         markedTextLayer.string = nil
         markedTextLayer.frame = bounds
         rebuildMarkedTextGlyphLayers(
@@ -3247,12 +3280,13 @@ final class TerminalView: MTKView, NSTextInputClient {
 
             var targetCol = baseCol
             let cellAtBase = model.grid.cell(at: row, col: targetCol)
-            if cellAtBase.isWideContinuation {
+            if cellAtBase.isWideContinuation || cellAtBase.isWideWrapSpacer {
                 targetCol = max(0, targetCol - 1)
             }
 
             let cell = model.grid.cell(at: row, col: targetCol)
             guard !cell.isWideContinuation,
+                  !cell.isWideWrapSpacer,
                   cell.codepoint >= 0x20,
                   let scalar = UnicodeScalar(cell.codepoint) else {
                 return nil
@@ -3300,6 +3334,18 @@ extension TerminalView: MTKViewDelegate {
         guard !renderingSuppressed,
               let renderer = renderer,
               let controller = terminalController else { return }
+        let activeScale = currentBackingScaleFactor()
+        if layer?.contentsScale != activeScale {
+            layer?.contentsScale = activeScale
+            applyRenderTargetColorSpace()
+        }
+        if activeScale != renderer.glyphAtlas.scaleFactor {
+            renderer.glyphAtlas.updateScaleFactor(activeScale)
+            updateTerminalSize(notificationMode: .immediateAndDeferred)
+            updateMarkedTextOverlay()
+        }
+        _ = syncDrawableSizeToBoundsIfNeeded()
+        guard view.drawableSize.width > 0, view.drawableSize.height > 0 else { return }
         RenderFPSMonitor.shared.recordFrame()
         lastDisplaySubmissionTime = CACurrentMediaTime()
         deferredDisplayUpdateWorkItem?.cancel()
@@ -3627,6 +3673,11 @@ final class TerminalScrollView: NSScrollView {
 
     private var isUserDraggingScroller: Bool {
         (verticalScroller as? TerminalScroller)?.isTrackingMouse ?? false
+    }
+
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
     }
 
     init(frame: NSRect, renderer: MetalRenderer) {

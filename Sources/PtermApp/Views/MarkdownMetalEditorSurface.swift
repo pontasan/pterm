@@ -335,7 +335,7 @@ final class MarkdownMetalSurfaceView: MTKView, MTKViewDelegate {
             return 0
         }
         pruneExpiredPreviews(now: CACurrentMediaTime())
-        let scaleFactor = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scaleFactor = currentBackingScaleFactor()
         return rebuildVisibleGlyphVerticesIfNeeded(
             textView: textView,
             clipView: clipView,
@@ -474,6 +474,15 @@ final class MarkdownMetalSurfaceView: MTKView, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        let scaleFactor = currentBackingScaleFactor()
+        if layer?.contentsScale != scaleFactor {
+            layer?.contentsScale = scaleFactor
+            applyRenderTargetColorSpace()
+        }
+        if renderer.glyphAtlas.scaleFactor != scaleFactor {
+            renderer.glyphAtlas.updateScaleFactor(scaleFactor)
+        }
+        _ = syncDrawableSizeToBoundsIfNeeded()
         guard let textView,
               let clipView,
               drawableSize.width > 0,
@@ -488,10 +497,6 @@ final class MarkdownMetalSurfaceView: MTKView, MTKViewDelegate {
             return
         }
 
-        let scaleFactor = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        if renderer.glyphAtlas.scaleFactor != scaleFactor {
-            renderer.glyphAtlas.updateScaleFactor(scaleFactor)
-        }
         let now = CACurrentMediaTime()
         updateMarkedTextOverlay()
         pruneExpiredPreviews(now: now)
@@ -598,8 +603,18 @@ final class MarkdownMetalSurfaceView: MTKView, MTKViewDelegate {
         return glyphVertexScratch.count
     }
 
+    private func currentBackingScaleFactor() -> CGFloat {
+        if let windowScale = window?.backingScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        if let screenScale = NSScreen.main?.backingScaleFactor, screenScale > 0 {
+            return screenScale
+        }
+        return 2.0
+    }
+
     private func syncScaleFactor() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = currentBackingScaleFactor()
         layer?.contentsScale = scale
         if renderer.glyphAtlas.scaleFactor != scale {
             renderer.glyphAtlas.updateScaleFactor(scale)
@@ -611,11 +626,14 @@ final class MarkdownMetalSurfaceView: MTKView, MTKViewDelegate {
 
     @discardableResult
     private func syncDrawableSizeToBoundsIfNeeded() -> Bool {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let expected = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        guard expected.width > 0, expected.height > 0 else { return false }
-        guard abs(drawableSize.width - expected.width) > 1 ||
-                abs(drawableSize.height - expected.height) > 1 else {
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        let scale = currentBackingScaleFactor()
+        let expected = CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
+        guard abs(drawableSize.width - expected.width) > 0.5 ||
+                abs(drawableSize.height - expected.height) > 0.5 else {
             return false
         }
         drawableSize = expected

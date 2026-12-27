@@ -66,12 +66,14 @@ final class SplitRenderView: MTKView {
         self.colorPixelFormat = MetalRenderer.renderTargetPixelFormat
         self.clearColor = renderer.terminalClearColor
         self.framebufferOnly = true
+        self.autoResizeDrawable = false
         self.isPaused = true
         self.enableSetNeedsDisplay = true
         self.preferredFramesPerSecond = 30
         self.wantsLayer = true
         applyRenderTargetColorSpace()
         updateOpacityMode()
+        syncScaleFactor()
     }
 
     @available(*, unavailable)
@@ -190,6 +192,7 @@ final class SplitRenderView: MTKView {
             return
         }
 
+        let currentScale = currentBackingScaleFactor()
         var activeKeys = Set<String>()
         for item in snapshots {
             for placement in TerminalInlineImageSupport.detectPlacements(in: item.snapshot) {
@@ -221,6 +224,7 @@ final class SplitRenderView: MTKView {
                     inlineImageLayerIDs[key] = InlineImageLayerID(ownerID: ownerID, index: placement.index)
                     return layer
                 }()
+                imageLayer.contentsScale = currentScale
                 imageLayer.frame = frame
                 imageLayer.contents = cgImage
                 imageLayer.isHidden = false
@@ -338,13 +342,29 @@ final class SplitRenderView: MTKView {
         _ = renderer.compactIdleGlyphAtlas(maximumInactiveGenerations: 0)
     }
 
+    private func currentBackingScaleFactor() -> CGFloat {
+        if let windowScale = window?.backingScaleFactor, windowScale > 0 {
+            return windowScale
+        }
+        if let screenScale = NSScreen.main?.backingScaleFactor, screenScale > 0 {
+            return screenScale
+        }
+        return 2.0
+    }
+
     @discardableResult
     private func syncDrawableSizeToBoundsIfNeeded() -> Bool {
-        let newScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let expectedSize = CGSize(width: bounds.width * newScale, height: bounds.height * newScale)
-        guard expectedSize.width > 0, expectedSize.height > 0 else { return false }
-        guard abs(drawableSize.width - expectedSize.width) > 1 ||
-                abs(drawableSize.height - expectedSize.height) > 1 else {
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        let newScale = currentBackingScaleFactor()
+        if layer?.contentsScale != newScale {
+            layer?.contentsScale = newScale
+        }
+        let expectedSize = CGSize(
+            width: max(1, (bounds.width * newScale).rounded()),
+            height: max(1, (bounds.height * newScale).rounded())
+        )
+        guard abs(drawableSize.width - expectedSize.width) > 0.5 ||
+                abs(drawableSize.height - expectedSize.height) > 0.5 else {
             return false
         }
         drawableSize = expectedSize
@@ -356,8 +376,11 @@ final class SplitRenderView: MTKView {
     }
 
     private func syncScaleFactor() {
-        let newScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let newScale = currentBackingScaleFactor()
         layer?.contentsScale = newScale
+        for imageLayer in inlineImageLayers.values {
+            imageLayer.contentsScale = newScale
+        }
         applyRenderTargetColorSpace()
         if newScale != renderer.glyphAtlas.scaleFactor {
             renderer.glyphAtlas.updateScaleFactor(newScale)
@@ -406,7 +429,18 @@ extension SplitRenderView: MTKViewDelegate {
     func draw(in view: MTKView) {
         idleBufferReleaseTimer?.invalidate()
         idleBufferReleaseTimer = nil
+        let activeScale = currentBackingScaleFactor()
+        if layer?.contentsScale != activeScale {
+            layer?.contentsScale = activeScale
+            applyRenderTargetColorSpace()
+        }
+        if activeScale != renderer.glyphAtlas.scaleFactor {
+            renderer.glyphAtlas.updateScaleFactor(activeScale)
+        }
+        _ = syncDrawableSizeToBoundsIfNeeded()
         guard !cellRefs.isEmpty,
+              view.drawableSize.width > 0,
+              view.drawableSize.height > 0,
               let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {

@@ -643,14 +643,14 @@ final class MetalRenderer {
     }
 
     private func glyphSamplerForCurrentOutput() -> MTLSamplerState? {
-        if glyphAtlas.scaleFactor <= 1.0 {
+        if glyphAtlas.usesOversampledRasterizationForCurrentDisplay {
             return thumbnailSampler ?? sampler
         }
         return sampler
     }
 
     private func glyphPipelineForCurrentOutput() -> MTLRenderPipelineState? {
-        if glyphAtlas.scaleFactor <= 1.0 {
+        if glyphAtlas.usesOversampledRasterizationForCurrentDisplay {
             return lowDPIGlyphPipeline ?? glyphPipeline
         }
         return glyphPipeline
@@ -925,6 +925,8 @@ final class MetalRenderer {
                 transientTextOverlays: [TransientTextOverlay] = [],
                 suppressCursorBlink: Bool = false,
                 in view: MTKView) {
+        let drawableSize = view.drawableSize
+        guard drawableSize.width > 0, drawableSize.height > 0 else { return }
         guard let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else {
@@ -932,7 +934,6 @@ final class MetalRenderer {
         }
 
         // Build local uniforms (avoid shared mutable state across concurrent renders)
-        let drawableSize = view.drawableSize
         let vp = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
         var uniforms = MetalUniforms(
             viewportSize: vp,
@@ -1072,13 +1073,14 @@ final class MetalRenderer {
                 transientTextOverlays: [TransientTextOverlay] = [],
                 suppressCursorBlink: Bool = false,
                 in view: MTKView) {
+        let drawableSize = view.drawableSize
+        guard drawableSize.width > 0, drawableSize.height > 0 else { return }
         guard let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else {
             return
         }
 
-        let drawableSize = view.drawableSize
         let vp = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
         var uniforms = MetalUniforms(
             viewportSize: vp,
@@ -1213,7 +1215,9 @@ final class MetalRenderer {
                                   linkUnderline: LinkUnderline? = nil,
                                   transientTextOverlays: [TransientTextOverlay] = [],
                                   scaleFactor: Float,
-                                  bufferSet: ViewBufferSet) -> VertexData {
+                                  bufferSet: ViewBufferSet,
+                                  allowAtlasGrowthRetry: Bool = true) -> VertexData {
+        let initialAtlasRevision = glyphAtlas.atlasRevision
         let vd = bufferSet.terminalVertexScratch
         vd.reset()
 
@@ -1740,6 +1744,21 @@ final class MetalRenderer {
             )
         }
 
+        if allowAtlasGrowthRetry, glyphAtlas.atlasRevision != initialAtlasRevision {
+            return buildVertexData(
+                model: model,
+                scrollback: scrollback,
+                scrollOffset: scrollOffset,
+                selection: selection,
+                searchHighlight: searchHighlight,
+                linkUnderline: linkUnderline,
+                transientTextOverlays: transientTextOverlays,
+                scaleFactor: scaleFactor,
+                bufferSet: bufferSet,
+                allowAtlasGrowthRetry: false
+            )
+        }
+
         // Scrollbar is handled by NSScroller overlay in TerminalView
         return vd
     }
@@ -1750,7 +1769,9 @@ final class MetalRenderer {
                                  linkUnderline: LinkUnderline? = nil,
                                  transientTextOverlays: [TransientTextOverlay] = [],
                                  scaleFactor: Float,
-                                 bufferSet: ViewBufferSet) -> VertexData {
+                                 bufferSet: ViewBufferSet,
+                                 allowAtlasGrowthRetry: Bool = true) -> VertexData {
+        let initialAtlasRevision = glyphAtlas.atlasRevision
         let vd = bufferSet.terminalVertexScratch
         vd.reset()
         var cachedGlyphs: [UInt32: GlyphAtlas.GlyphInfo] = [:]
@@ -2310,6 +2331,19 @@ final class MetalRenderer {
             )
         }
 
+        if allowAtlasGrowthRetry, glyphAtlas.atlasRevision != initialAtlasRevision {
+            return buildVertexData(
+                snapshot: snapshot,
+                selection: selection,
+                searchHighlight: searchHighlight,
+                linkUnderline: linkUnderline,
+                transientTextOverlays: transientTextOverlays,
+                scaleFactor: scaleFactor,
+                bufferSet: bufferSet,
+                allowAtlasGrowthRetry: false
+            )
+        }
+
         return vd
     }
 
@@ -2505,6 +2539,7 @@ final class MetalRenderer {
             encoder.setRenderPipelineState(pipeline)
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<MetalUniforms>.size, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MetalUniforms>.size, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertexData.cursorVertices.count / floatsPerVertex)
         }
 

@@ -567,6 +567,12 @@ final class TerminalController {
                 }
             }
         }
+
+        model.onPrimaryResizeScrollOut = { [weak self] row in
+            guard let self = self else { return }
+            self.recordSemanticScrolledRow(row)
+            self.scrollback.appendRow(row)
+        }
     }
 
     private func liveInlineImagePlaceholderIndicesLocked() -> Set<Int> {
@@ -971,7 +977,7 @@ final class TerminalController {
         var text = ""
         for col in 0..<cols {
             let cell = model.grid.cell(at: row, col: col)
-            if cell.isWideContinuation { continue }
+            if cell.isWideContinuation || cell.isWideWrapSpacer { continue }
             if cell.hasInlineImage { continue }
             text.append(cell.renderedString())
         }
@@ -1668,10 +1674,21 @@ final class TerminalController {
                 // Re-wrap scrollback content when column width changes so that
                 // previously soft-wrapped lines are joined and re-wrapped at the
                 // new width instead of being displayed at the old width.
+                // When the top row of the primary grid is itself a soft-wrapped
+                // continuation of scrollback's last row, extract that trailing
+                // logical line from scrollback so it reflows seamlessly with the grid.
+                var leadingScrolledPrefix: [Cell] = []
                 if cols != oldCols {
-                    scrollback.reflow(oldCols: oldCols, newCols: cols)
+                    let joinsAcrossBoundary = model.primaryGridStartsSoftWrapped && scrollback.rowCount > 0
+                    if let extracted = scrollback.reflow(
+                        oldCols: oldCols,
+                        newCols: cols,
+                        extractingTrailingLogicalLine: joinsAcrossBoundary
+                    ) {
+                        leadingScrolledPrefix = extracted
+                    }
                 }
-                model.resize(newRows: rows, newCols: cols)
+                model.resize(newRows: rows, newCols: cols, leadingScrolledPrefix: leadingScrolledPrefix)
                 // Reflow changes what every tracked row means.
                 if appScrollSelectionTracker != nil {
                     dropAppScrollSelectionLocked()
@@ -3523,7 +3540,7 @@ final class TerminalController {
         var column = min(end, row.count - 1)
         while column >= 0 {
             let cell = row[column]
-            if cell.isWideContinuation || cell.codepoint == 0x20 {
+            if cell.isWideContinuation || cell.isWideWrapSpacer || cell.codepoint == 0x20 {
                 column -= 1
                 continue
             }
@@ -3537,7 +3554,7 @@ final class TerminalController {
         for column in start...end {
             guard column >= 0, column < row.count else { continue }
             let cell = row[column]
-            if cell.isWideContinuation || cell.hasInlineImage { continue }
+            if cell.isWideContinuation || cell.isWideWrapSpacer || cell.hasInlineImage { continue }
             output.append(cell.renderedString())
         }
     }
@@ -3605,7 +3622,7 @@ final class TerminalController {
         columnsBuffer.removeAll(keepingCapacity: true)
         columnsBuffer.reserveCapacity(cells.count)
         for (index, cell) in cells.enumerated() {
-            if cell.isWideContinuation || cell.hasInlineImage { continue }
+            if cell.isWideContinuation || cell.isWideWrapSpacer || cell.hasInlineImage { continue }
             let rendered = cell.renderedString()
             if !rendered.isEmpty {
                 text.append(rendered)
@@ -3635,7 +3652,7 @@ final class TerminalController {
         var charToCol: [Int: Int] = [:]
 
         for (column, cell) in cells.enumerated() {
-            if cell.isWideContinuation || cell.hasInlineImage { continue }
+            if cell.isWideContinuation || cell.isWideWrapSpacer || cell.hasInlineImage { continue }
             let rendered = cell.renderedString()
             guard !rendered.isEmpty else { continue }
             // Use UTF-16 offset for NSRange compatibility with NSDataDetector

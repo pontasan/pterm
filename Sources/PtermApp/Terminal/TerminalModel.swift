@@ -129,6 +129,9 @@ final class TerminalModel {
 
     /// Callback when a line scrolls off the top of the screen (for scrollback)
     var onScrollOut: ((ScrollbackBuffer.BufferedRow) -> Void)?
+    /// Callback when primary-screen rows are trimmed off the top during a resize
+    /// (invoked even while alternate screen is currently active).
+    var onPrimaryResizeScrollOut: ((ScrollbackBuffer.BufferedRow) -> Void)?
 
     /// Callback when title changes
     var onTitleChange: ((String) -> Void)?
@@ -1281,13 +1284,30 @@ final class TerminalModel {
                 grid.writeFullRowDoubleWidthDefaultCellsAtRowStart(remainingBase, atRow: cursor.row)
                 remainingBase = remainingBase.advanced(by: rowCapacity)
                 remainingCount -= rowCapacity
-                cursor.col = visibleCols
+                let writtenCols = rowCapacity * 2
+                cursor.col = writtenCols
 
-                if remainingCount > 0 && cursor.autoWrapMode {
-                    cursor.col = 0
-                    lineFeed()
-                    grid.setWrapped(cursor.row, true)
-                    continue
+                if remainingCount > 0 {
+                    if cursor.autoWrapMode {
+                        if writtenCols < visibleCols {
+                            for spacerCol in writtenCols..<visibleCols {
+                                grid.setCell(
+                                    Cell.wideWrapSpacer(attributes: .default),
+                                    at: cursor.row,
+                                    col: spacerCol
+                                )
+                            }
+                        }
+                        cursor.col = 0
+                        lineFeed()
+                        grid.setWrapped(cursor.row, true)
+                        continue
+                    } else if writtenCols < visibleCols {
+                        handlePrint(remainingBase.pointee)
+                        remainingBase = remainingBase.advanced(by: 1)
+                        remainingCount -= 1
+                        continue
+                    }
                 }
             } else {
                 let available = visibleCols - cursor.col
@@ -2535,6 +2555,17 @@ final class TerminalModel {
         let visibleCols = visibleColumnCount(for: cursor.row)
         if cursor.col + charWidth > visibleCols {
             if cursor.autoWrapMode {
+                if charWidth > 1 && cursor.col < visibleCols {
+                    var spacerAttributes = CellAttributes.default
+                    spacerAttributes.background = currentPrintAttributes().background
+                    for spacerCol in cursor.col..<visibleCols {
+                        grid.setCell(
+                            Cell.wideWrapSpacer(attributes: spacerAttributes),
+                            at: cursor.row,
+                            col: spacerCol
+                        )
+                    }
+                }
                 cursor.col = 0
                 lineFeed()
                 grid.setWrapped(cursor.row, true)
@@ -5291,31 +5322,98 @@ final class TerminalModel {
 
     // MARK: - Resize
 
-    func resize(newRows: Int, newCols: Int) {
-        let result = grid.resize(newRows: newRows, newCols: newCols,
-                                  cursorRow: cursor.row, cursorCol: cursor.col)
+    /// True when row 0 of the primary screen grid is a soft-wrapped continuation
+    /// of the last row stored in scrollback.
+    var primaryGridStartsSoftWrapped: Bool {
+        let primaryGrid = isAlternateScreen ? alternateGrid : grid
+        guard let primaryGrid, primaryGrid.rows > 0 else { return false }
+        return primaryGrid.isWrapped(0)
+    }
 
-        // Save trimmed rows to scrollback before they are lost
-        for trimmed in result.trimmedRows {
-            onScrollOut?(
-                ScrollbackBuffer.BufferedRow(
-                    cells: trimmed.cells,
-                    cellCount: trimmed.cells.count,
-                    isWrapped: trimmed.isWrapped,
-                    encodingHint: .unknown
+    func resize(newRows: Int, newCols: Int, leadingScrolledPrefix: [Cell] = []) {
+        let resizeScrollOut = onPrimaryResizeScrollOut ?? onScrollOut
+
+        if isAlternateScreen {
+            if let primaryGrid = alternateGrid {
+                let savedRow = cursor.savedState?.row ?? 0
+                let savedCol = cursor.savedState?.col ?? 0
+                let primaryResult = primaryGrid.resize(
+                    newRows: newRows,
+                    newCols: newCols,
+                    cursorRow: savedRow,
+                    cursorCol: savedCol,
+                    cursorPendingWrap: false,
+                    leadingScrolledPrefix: leadingScrolledPrefix
                 )
+                for trimmed in primaryResult.trimmedRows {
+                    resizeScrollOut?(
+                        ScrollbackBuffer.BufferedRow(
+                            cells: trimmed.cells,
+                            cellCount: trimmed.cells.count,
+                            isWrapped: trimmed.isWrapped,
+                            encodingHint: .unknown
+                        )
+                    )
+                }
+                if cursor.savedState != nil {
+                    cursor.savedState?.row = primaryResult.cursorRow
+                    cursor.savedState?.col = primaryResult.cursorCol
+                }
+            }
+
+            let altResult = grid.resize(
+                newRows: newRows,
+                newCols: newCols,
+                cursorRow: cursor.row,
+                cursorCol: cursor.col,
+                cursorPendingWrap: cursor.pendingWrap
             )
+            rows = newRows
+            cols = newCols
+            reportedLinesPerScreen = newRows
+            cursor.row = altResult.cursorRow
+            cursor.col = altResult.cursorCol
+            cursor.pendingWrap = altResult.cursorPendingWrap
+        } else {
+            let result = grid.resize(
+                newRows: newRows,
+                newCols: newCols,
+                cursorRow: cursor.row,
+                cursorCol: cursor.col,
+                cursorPendingWrap: cursor.pendingWrap,
+                leadingScrolledPrefix: leadingScrolledPrefix
+            )
+
+            // Save trimmed rows to scrollback before they are lost
+            for trimmed in result.trimmedRows {
+                resizeScrollOut?(
+                    ScrollbackBuffer.BufferedRow(
+                        cells: trimmed.cells,
+                        cellCount: trimmed.cells.count,
+                        isWrapped: trimmed.isWrapped,
+                        encodingHint: .unknown
+                    )
+                )
+            }
+
+            _ = alternateGrid?.resize(
+                newRows: newRows,
+                newCols: newCols,
+                cursorRow: 0,
+                cursorCol: 0
+            )
+            rows = newRows
+            cols = newCols
+            reportedLinesPerScreen = newRows
+            cursor.row = result.cursorRow
+            cursor.col = result.cursorCol
+            cursor.pendingWrap = result.cursorPendingWrap
+            if let saved = cursor.savedState {
+                cursor.savedState?.row = max(0, min(saved.row, max(0, newRows - 1)))
+                cursor.savedState?.col = max(0, min(saved.col, max(0, newCols - 1)))
+            }
         }
 
-        // Alternate grid doesn't need cursor-aware re-wrap
-        _ = alternateGrid?.resize(newRows: newRows, newCols: newCols,
-                                   cursorRow: 0, cursorCol: 0)
-        rows = newRows
-        cols = newCols
-        reportedLinesPerScreen = newRows
-        cursor.row = result.cursorRow
-        cursor.col = result.cursorCol
-        cursor.pendingWrap = false
         initTabStops()
         clampCursorToVisibleLineWidth()
     }
